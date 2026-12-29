@@ -1307,19 +1307,19 @@ struct SeriesDetailView: View {
                 }
                 Text(playerTimeLabel(scrubValue ?? playerControl.current))
                     .font(.caption.monospacedDigit()).foregroundStyle(.white)
-                Slider(value: Binding(
-                    get: { scrubValue ?? playerControl.current },
-                    set: { scrubValue = $0 }
-                ), in: 0...max(playerControl.total, 1)) { editing in
-                    if editing {
+                BufferedSeekBar(
+                    current: scrubValue ?? playerControl.current,
+                    buffered: playerControl.buffered,
+                    total: max(playerControl.total, 1),
+                    onScrub: { value in
                         hideControlsTask?.cancel()
-                    } else if let target = scrubValue {
+                        scrubValue = value
+                    },
+                    onCommit: { target in
                         playerControl.seek(to: target)
                         scrubValue = nil
                         showPlayerControls()
-                    }
-                }
-                .tint(.white)
+                    })
                 Text(playerTimeLabel(playerControl.total))
                     .font(.caption.monospacedDigit()).foregroundStyle(.white)
                 Menu {
@@ -4439,4 +4439,47 @@ struct RoutePickerButton: UIViewRepresentable {
         return view
     }
     func updateUIView(_ uiView: AVRoutePickerView, context: Context) {}
+}
+
+
+/// SenPlayer 式三段进度条（1.09）：已播白色实段、已加载浅灰段
+/// （播放点前方）、未加载暗段，圆点拖动 seek。系统 Slider 画不了
+/// 缓冲段，故自绘；mpv / 系统 AV 共用此底栏，KS 内核走其自带
+/// 进度条（patch-ks 给 KSSlider 补同款缓冲段）。
+private struct BufferedSeekBar: View {
+    let current: TimeInterval
+    let buffered: TimeInterval
+    let total: TimeInterval
+    let onScrub: (TimeInterval) -> Void
+    let onCommit: (TimeInterval) -> Void
+
+    var body: some View {
+        GeometryReader { geo in
+            let width = max(geo.size.width, 1)
+            let playedFrac = min(max(current / total, 0), 1)
+            let bufferedFrac = min(max(buffered / total, playedFrac), 1)
+            ZStack(alignment: .leading) {
+                Capsule().fill(Color.white.opacity(0.25))
+                    .frame(width: width, height: 4)
+                Capsule().fill(Color.white.opacity(0.5))
+                    .frame(width: width * bufferedFrac, height: 4)
+                Capsule().fill(Color.white)
+                    .frame(width: width * playedFrac, height: 4)
+                Circle().fill(Color.white)
+                    .frame(width: 14, height: 14)
+                    .shadow(color: .black.opacity(0.35), radius: 2, y: 1)
+                    .offset(x: min(max(width * playedFrac - 7, 0), width - 14))
+            }
+            .frame(width: width, height: 28)
+            .contentShape(Rectangle())
+            .gesture(DragGesture(minimumDistance: 0).onChanged { value in
+                let frac = min(max(value.location.x / width, 0), 1)
+                onScrub(frac * total)
+            }.onEnded { value in
+                let frac = min(max(value.location.x / width, 0), 1)
+                onCommit(frac * total)
+            })
+        }
+        .frame(height: 28)
+    }
 }

@@ -41,6 +41,10 @@ final class PlayerControl: ObservableObject {
     @Published var isPlaying = true
     @Published var current: TimeInterval = 0
     @Published var total: TimeInterval = 0
+    /// 已加载到的时间点（1.09 缓冲段）：进度条在播放点前方画浅色段，
+    /// 三内核分别上报（mpv demuxer-cache-time / AV loadedTimeRanges
+    /// 或拆封装已生成时长 / KS playableTime）。
+    @Published var buffered: TimeInterval = 0
     @Published var rate: Double = 1
     weak var vc: PlayerEngine?
 
@@ -54,6 +58,7 @@ final class PlayerControl: ObservableObject {
         onSeek?(time)
         vc?.seekPlayback(to: time)
         current = time
+        if buffered < time { buffered = time }
         updateNowPlaying(force: true)
     }
     func setRate(_ value: Double) {
@@ -187,7 +192,20 @@ final class PlayerControl: ObservableObject {
     func noteTime(current: TimeInterval, total: TimeInterval) {
         self.current = current
         if total > 0 { self.total = total }
+        if buffered < current { buffered = current }
+        if self.total > 0, buffered > self.total { buffered = self.total }
         updateNowPlaying()
+    }
+
+    /// 内核上报已加载位置。正常只前进；seek 后缓存终点大幅回退
+    /// （>5 秒）时跟随回退，免得缓冲段虚报旧位置。
+    func noteBuffered(_ time: TimeInterval) {
+        guard time.isFinite else { return }
+        if time > buffered {
+            buffered = total > 0 ? min(time, total) : time
+        } else if time < buffered - 5 {
+            buffered = max(time, current)
+        }
     }
 
     func notePlaying(_ playing: Bool) {
@@ -371,7 +389,11 @@ final class KSPlayerViewController: UIViewController, UIGestureRecognizerDelegat
         playerView.onEnded = { [weak self] in self?.onEnded?() }
         playerView.onError = { [weak self] in self?.onError?() }
         playerView.onTime = { [weak self] current, total in
-            self?.control?.noteTime(current: current, total: total)
+            guard let self else { return }
+            self.control?.noteTime(current: current, total: total)
+            if let playable = self.playerView.playerLayer?.player.playableTime {
+                self.control?.noteBuffered(playable)
+            }
         }
         playerView.onPlaying = { [weak self] playing in self?.control?.notePlaying(playing) }
         // KS 自带进度条/手势 seek 不走 PlayerControl.seek，单独透传上层监测停滞
@@ -507,6 +529,7 @@ final class KSPlayerViewController: UIViewController, UIGestureRecognizerDelegat
         control?.rate = PlaybackPrefs.defaultRate
         control?.current = startTime
         control?.total = 0
+        control?.buffered = startTime
         control?.isPlaying = true
         PlaybackAudioSession.activate()
         PlaybackDiagnostics.log("KS 起播 \(PlaybackDiagnostics.masked(url)) start=\(Int(startTime))s")

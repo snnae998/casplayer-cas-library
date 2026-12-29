@@ -238,6 +238,7 @@ final class MPVPlayerViewController: UIViewController, UIGestureRecognizerDelega
         _ = api.setOptionString(handle, "sid", subtitleOn ? "auto" : "no")
         _ = api.initialize(handle)
         _ = api.observeProperty(handle, 0, "time-pos", MPVConst.formatDouble)
+        _ = api.observeProperty(handle, 0, "demuxer-cache-time", MPVConst.formatDouble)
         _ = api.observeProperty(handle, 0, "duration", MPVConst.formatDouble)
         _ = api.observeProperty(handle, 0, "pause", MPVConst.formatFlag)
         api.setWakeupCallback(handle, { ctx in
@@ -254,6 +255,7 @@ final class MPVPlayerViewController: UIViewController, UIGestureRecognizerDelega
         control?.rate = PlaybackPrefs.defaultRate
         control?.current = startTime
         control?.total = 0
+        control?.buffered = startTime
         control?.isPlaying = true
         lastReport = -10
         sanitizer.reset(startTime: startTime)
@@ -376,6 +378,8 @@ final class MPVPlayerViewController: UIViewController, UIGestureRecognizerDelega
                                 self.lastReport = current
                                 self.onProgress?(current, control.total)
                             }
+                        case "demuxer-cache-time":
+                            control.noteBuffered(doubleValue)
                         case "duration":
                             let total = doubleValue
                             if total > 0 { control.noteTime(current: control.current, total: total); self.sanitizer.noteTotal(total) }
