@@ -34,6 +34,8 @@ actor Cloud189 {
     func clearPlayingFileId(ifMatches id: String) {
         if currentPlayingFileId == id { currentPlayingFileId = nil }
     }
+    /// 1.08(1) 开播五秒直删：已排期/正在直删的 fileId，防重复排期。
+    private var directDeleteScheduled: Set<String> = []
     private var sessionKey: String?
     private var sessionSecret: String?
 
@@ -329,6 +331,72 @@ actor Cloud189 {
         guard let url = URL(string: urlString),
               let cookies = HTTPCookieStorage.shared.cookies(for: url) else { return "" }
         return cookies.map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
+    }
+
+    /// 1.08(1)：开播五秒后直删还原文件（同 Sen 口径）。
+    /// 直删 = DELETE 进回收站后，立即按同一 fileId 做 CLEAR_RECYCLE 逐文件
+    /// 永久删除，不进回收站留存、不占空间；绝不用 EMPTY_RECYCLE 清整个
+    /// 回收站，避免误删用户自己手动删除的文件。已发直链继续播/拖进度，
+    /// 换集重新还原。失败重试，仍失败保留记录走原保留时长清理兜底。
+    func scheduleDirectDeleteAfterStart(_ file: RestoredFile) {
+        guard !directDeleteScheduled.contains(file.fileId) else { return }
+        directDeleteScheduled.insert(file.fileId)
+        Task {
+            try? await Task.sleep(nanoseconds: 5_000_000_000)
+            await self.performDirectDelete(file)
+        }
+    }
+
+    private func performDirectDelete(_ file: RestoredFile) async {
+        defer { directDeleteScheduled.remove(file.fileId) }
+        var lastError: Error?
+        for attempt in 0..<3 {
+            do {
+                try await deleteDirect(fileId: file.fileId, fileName: file.fileName,
+                                       folderId: file.folderId)
+                RestoreRecordStore.removeByFileId(file.fileId)
+                clearPlayingFileId(ifMatches: file.fileId)
+                return
+            } catch {
+                lastError = error
+                if attempt < 2 {
+                    try? await Task.sleep(nanoseconds: UInt64(attempt + 1) * 2_000_000_000)
+                }
+            }
+        }
+        // 直删失败不打断播放：文件与记录保留，原过期清理下次重试。
+        print("CASPlayer direct-delete failed file=\(file.fileId): \(lastError?.localizedDescription ?? "")")
+    }
+
+    /// 逐文件永久删除：DELETE + CLEAR_RECYCLE（同一 taskInfos）。
+    func deleteDirect(fileId: String, fileName: String, folderId: String) async throws {
+        try await ensureLogin()
+        let infos = "[{\"fileId\":\"\(fileId)\",\"fileName\":\"\(fileName)\",\"isFolder\":0}]"
+        // 第一步删进回收站（文件已不在目录视为已删，继续第二步清回收站残留）
+        do {
+            let r = try await signedPlainRequest(
+                "https://api.cloud.189.cn/batch/createBatchTask.action",
+                form: ["type": "DELETE", "taskInfos": infos])
+            if let taskId = r["taskId"] { await waitBatchTask(type: "DELETE", taskId: "\(taskId)") }
+        } catch {
+            // 目录核对文件已不在则不算失败；还在则抛错重试
+            if !(try await verifyDeleted(fileId: fileId, fileName: fileName, folderId: folderId)) {
+                throw error
+            }
+        }
+        guard try await verifyDeleted(fileId: fileId, fileName: fileName, folderId: folderId) else {
+            throw Cloud189Error.message("直删失败：文件仍在还原文件夹")
+        }
+        // 第二步逐文件永久删除回收站中这一份（不是清空整个回收站）
+        let r2 = try await signedPlainRequest(
+            "https://api.cloud.189.cn/batch/createBatchTask.action",
+            form: ["type": "CLEAR_RECYCLE", "taskInfos": infos])
+        if let code = (r2["res_code"] as? NSNumber)?.intValue, code != 0 {
+            throw Cloud189Error.message("直删失败：永久删除被拒 \(Self.serverDetail(r2))")
+        }
+        if let taskId = r2["taskId"] {
+            _ = await waitBatchTaskDone(type: "CLEAR_RECYCLE", taskId: "\(taskId)")
+        }
     }
 
     /// 删还原文件进回收站并核对真删掉（不立即清回收站）。安卓走网页端 cookie 接口

@@ -1025,7 +1025,7 @@ struct SeriesDetailView: View {
         // 点集弹出全屏播放器并强制横屏，退出回详情竖屏；详情不再内嵌播放器
         .fullScreenCover(isPresented: $showPlayer, onDismiss: {
             Orientation.portrait()
-            // 还原文件按保留时长复用（秒传按大小扣额度），退出不立即删；
+            // 还原文件开播五秒已直删（1.08(1)），退出只清标记；直删失败的走保留时长兜底；
             // 清正在播标记后触发过期清理（播放后触发，iOS无后台定时）。
             if let file = playingFile {
                 Task {
@@ -2653,6 +2653,7 @@ struct SeriesDetailView: View {
             UIApplication.shared.open(url) { opened in
                 DispatchQueue.main.async {
                     if opened {
+                        Task { await Cloud189.shared.scheduleDirectDeleteAfterStart(restored) }
                         ProgressStore.saveLastPlayed(seriesKey: seriesKey, entry: ep)
                         selectedGroupId = targetGroup(for: ep).first?.id
                         progressTick += 1
@@ -2700,8 +2701,7 @@ struct SeriesDetailView: View {
             do { restored = try await Cloud189.shared.restoreAndPlayURL(cas) }
             catch let e as StageError { throw e }
             catch { throw StageError(stage: "天翼秒传还原", underlying: error) }
-            // 安卓逻辑：记录日志 fileId 复用/收编/秒传，文件按保留时长留存；
-            // 播完/切集/退出都不立即删，超过保留时长没播才过期清理。
+            // 1.08(1)：开播五秒直删还原文件；直删失败才按保留时长过期清理兜底。
             let record = ProgressStore.record(seriesKey: seriesKey, entryId: ep.id)
             startTime = resumeAt ?? ((record?.current ?? 0) > 10 ? (record?.current ?? 0) : 0)
             playURL = restored.url
@@ -2718,6 +2718,8 @@ struct SeriesDetailView: View {
             ProgressStore.saveLastPlayed(seriesKey: seriesKey, entry: ep)
             progressTick += 1
             showPlayer = true
+            // 1.08(1)：开播五秒直删还原文件（逐文件永久删，不留回收站）
+            Task { await Cloud189.shared.scheduleDirectDeleteAfterStart(restored) }
             if item.isLibrary {
                 // 播放心跳（可选）：只报状态，失败不影响播放
                 Task { await CasLibraryClient.shared.heartbeat(itemId: ep.id) }
