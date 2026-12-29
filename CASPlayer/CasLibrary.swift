@@ -9,7 +9,7 @@ enum MediaSource: String, CaseIterable {
     case author
     case library
 
-    var label: String { self == .author ? "作者池" : "CAS片库" }
+    var label: String { self == .author ? "CAS片池" : "CAS片库" }
 
     private static let key = "media_source"
     static var current: MediaSource {
@@ -216,7 +216,7 @@ actor CasLibraryClient {
 
     private func send(_ request: URLRequest) async throws -> (Data, URLResponse) {
         var req = request
-        req.setValue("CASPlayer/1.08 (3) (iOS)", forHTTPHeaderField: "User-Agent")
+        req.setValue("CASPlayer/1.09 (iOS)", forHTTPHeaderField: "User-Agent")
         if req.value(forHTTPHeaderField: "Accept") == nil {
             req.setValue("application/json", forHTTPHeaderField: "Accept")
         }

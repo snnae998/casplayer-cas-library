@@ -463,7 +463,7 @@ struct LoginPromptCard: View {
                     .frame(width: 44, height: 44)
                     .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(state.source == .library ? "登录 CAS片库" : "登录片池")
+                    Text(state.source == .library ? "登录 CAS片库" : "登录 CAS片池")
                         .font(.system(size: 15, weight: .medium)).foregroundStyle(.primary)
                     Text(state.source == .library
                          ? "用片库账号登录后浏览海报墙、搜索剧集，点集本地还原播放"
@@ -583,9 +583,9 @@ struct AuthView: View {
             Image(systemName: "play.tv")
                 .font(.system(size: 56))
                 .foregroundStyle(.tint)
-            Text("授权 CASPlayer 访问你的片池账号")
+            Text("授权 CASPlayer 访问你的 CAS片池账户")
                 .font(.headline)
-            Text("取用免配额，不扣每小时额度。授权后可在片池网页「账号 → 授权应用」里随时解除。")
+            Text("取用免配额，不扣每小时额度。授权后可在 CAS片池网页「账号 → 授权应用」里随时解除。")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
@@ -594,7 +594,7 @@ struct AuthView: View {
                 Text(userCode)
                     .font(.system(size: 34, weight: .bold, design: .monospaced))
                     .textSelection(.enabled)
-                Text("在片池网页输入这个短码并点「同意授权」")
+                Text("在 CAS片池网页输入这个短码并点「同意授权」")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
                 if let verifyURL {
@@ -3076,7 +3076,7 @@ func maskAccount(_ raw: String) -> String {
 /// 设置页按目标图：片池大卡 + 分组白卡，图标浅灰圆底；
 /// 所有填写项收进二级页，主页只露状态行与开关。
 struct SettingsView: View {
-    /// 测试版显示「1.06 (3)」；正式版只显「1.06」（构建号为 0 时）。
+    /// 测试版显示「1.08 (3)」；正式版只显「1.09」（构建号为 0 时）。
     static var versionLabel: String {
         let v = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? ""
         let b = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? ""
@@ -3107,31 +3107,7 @@ struct SettingsView: View {
         ScrollView {
             Color.clear.frame(height: 0).scrollOffsetMarker
             VStack(alignment: .leading, spacing: 26) {
-                poolCard
-
-                section("片源", footer: "作者池走设备码授权、取用免配额；CAS片库用片库账号登录、按配额取用。两边登录分开保存，切换不影响另一边") {
-                    sourceRow(.author, detail: state.authorAuthorized ? "已授权" : "未登录")
-                    divider
-                    sourceRow(.library, detail: librarySourceDetail)
-                }
-
-                section("域名", footer: "换域名时在这里改，改后立即生效") {
-                    NavigationLink {
-                        PoolDomainEditView(poolDomain: $poolDomain)
-                    } label: {
-                        navRow("globe", .teal, "作者池域名",
-                               URL(string: poolDomain)?.host ?? poolDomain)
-                    }
-                    .buttonStyle(.plain)
-                    divider
-                    NavigationLink {
-                        LibraryDomainEditView(libraryDomain: $libraryDomain)
-                    } label: {
-                        navRow("globe", .indigo, "CAS片库域名",
-                               URL(string: libraryDomain)?.host ?? libraryDomain)
-                    }
-                    .buttonStyle(.plain)
-                }
+                accountCard
 
                 section("天翼云盘", footer: sweepStatus.isEmpty
                         ? "自动还原个人云文件夹并获取播放直链；过期文件删进回收站"
@@ -3296,58 +3272,23 @@ struct SettingsView: View {
         await state.refresh()
     }
 
-    // MARK: 片池大卡
+    // MARK: 账户入口
 
-    private var librarySourceDetail: String {
-        guard state.libraryLoggedIn else { return "未登录" }
-        if let account = state.libraryAccount {
-            return "已登录 · 配额\(account.quotaText)"
-        }
-        return "已登录"
-    }
-
-    private func sourceRow(_ source: MediaSource, detail: String) -> some View {
-        Button {
-            Task { await state.setSource(source) }
-        } label: {
-            HStack(spacing: 12) {
-                icon(source == .author ? "person.2.fill" : "books.vertical.fill",
-                     source == .author ? .orange : .indigo)
-                Text(source.label)
-                    .font(.system(size: 16))
-                    .foregroundColor(Color(uiColor: .label))
-                Spacer(minLength: 8)
-                Text(detail)
-                    .font(.system(size: 14))
-                    .foregroundColor(Color(uiColor: .secondaryLabel))
-                    .lineLimit(1)
-                if state.source == source {
-                    Image(systemName: "checkmark")
-                        .font(.footnote.weight(.semibold))
-                        .foregroundStyle(.blue)
-                }
-            }
-            .padding(.horizontal, 14).padding(.vertical, 12)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-    }
-
-    private var poolCard: some View {
+    /// 1.09 正式版：设置页只留一个「账户」入口，片源切换、
+    /// 两边登录管理与域名修改全部收进账户页。
+    private var accountCard: some View {
         NavigationLink {
-            if state.source == .library {
-                LibraryAccountView(state: state)
-            } else {
-                PoolAccountView(state: state)
-            }
+            AccountSettingsView(state: state,
+                                poolDomain: $poolDomain,
+                                libraryDomain: $libraryDomain)
         } label: {
             HStack(spacing: 12) {
                 icon("person.fill", .orange)
-                Text(state.source == .library ? "CAS片库账号" : "作者池账号")
+                Text("账户")
                     .font(.system(size: 16))
                     .foregroundColor(Color(uiColor: .label))
                 Spacer(minLength: 8)
-                Text(poolCardStatus)
+                Text(accountCardStatus)
                     .font(.system(size: 15))
                     .foregroundColor(Color(uiColor: .secondaryLabel))
                     .lineLimit(1)
@@ -3362,23 +3303,11 @@ struct SettingsView: View {
         .buttonStyle(.plain)
     }
 
-    private var poolCardStatus: String {
+    private var accountCardStatus: String {
         if state.source == .library {
-            guard state.libraryLoggedIn else { return "未登录" }
-            if let account = state.libraryAccount {
-                return "已登录 · 配额\(account.quotaText)"
-            }
-            return "已登录"
+            return state.libraryLoggedIn ? "CAS片库 · 已登录" : "CAS片库 · 未登录"
         }
-        return state.authorAuthorized ? "已授权" : "未登录"
-    }
-
-    private var poolSubtitle: String {
-        guard state.authorized else { return "未登录 · 点按登录片池" }
-        if let name = state.accountName, !name.isEmpty {
-            return "\(maskAccount(name)) · 免配额"
-        }
-        return "免配额"
+        return state.authorAuthorized ? "CAS片池 · 已授权" : "CAS片池 · 未登录"
     }
 
     // MARK: 分组与行
@@ -3478,6 +3407,170 @@ struct SettingsView: View {
     }
 }
 
+/// 账户页（1.09 正式版）：CAS片池 / CAS片库的片源切换、
+/// 登录管理与域名修改统一收在这里。片源行点按切换，
+/// 右侧箭头进入对应账户管理，避免收起入口后登录退出无处可去。
+struct AccountSettingsView: View {
+    @ObservedObject var state: AppState
+    @Binding var poolDomain: String
+    @Binding var libraryDomain: String
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 26) {
+                section("片源", footer: "CAS片池走设备码授权、取用免配额；CAS片库用片库账号登录、按配额取用。两边登录分开保存，切换不影响另一边") {
+                    sourceRow(.author, detail: state.authorAuthorized ? "已授权" : "未登录")
+                    divider
+                    sourceRow(.library, detail: librarySourceDetail)
+                }
+
+                section("域名", footer: "换域名时在这里改，改后立即生效") {
+                    NavigationLink {
+                        PoolDomainEditView(poolDomain: $poolDomain)
+                    } label: {
+                        navRow("globe", .teal, "CAS片池",
+                               URL(string: poolDomain)?.host ?? poolDomain)
+                    }
+                    .buttonStyle(.plain)
+                    divider
+                    NavigationLink {
+                        LibraryDomainEditView(libraryDomain: $libraryDomain)
+                    } label: {
+                        navRow("globe", .indigo, "CAS片库",
+                               URL(string: libraryDomain)?.host ?? libraryDomain)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+            .padLimitedWidth(720)
+        }
+        .background(Color(uiColor: .systemGroupedBackground))
+        .navigationTitle("账户")
+        .navigationBarTitleDisplayMode(.inline)
+        .task {
+            poolDomain = CasPoolConfig.baseText
+            libraryDomain = CasLibraryConfig.baseText
+            await state.refresh()
+        }
+    }
+
+    private var librarySourceDetail: String {
+        guard state.libraryLoggedIn else { return "未登录" }
+        if let account = state.libraryAccount {
+            return "已登录 · 配额\(account.quotaText)"
+        }
+        return "已登录"
+    }
+
+    private func sourceRow(_ source: MediaSource, detail: String) -> some View {
+        HStack(spacing: 0) {
+            Button {
+                Task { await state.setSource(source) }
+            } label: {
+                HStack(spacing: 12) {
+                    icon(source == .author ? "person.2.fill" : "books.vertical.fill",
+                         source == .author ? .orange : .indigo)
+                    Text(source.label)
+                        .font(.system(size: 16))
+                        .foregroundColor(Color(uiColor: .label))
+                    Spacer(minLength: 8)
+                    Text(detail)
+                        .font(.system(size: 14))
+                        .foregroundColor(Color(uiColor: .secondaryLabel))
+                        .lineLimit(1)
+                    if state.source == source {
+                        Image(systemName: "checkmark")
+                            .font(.footnote.weight(.semibold))
+                            .foregroundStyle(.blue)
+                    }
+                }
+                .padding(.leading, 14)
+                .padding(.trailing, 2)
+                .padding(.vertical, 12)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("切换到\(source.label)")
+
+            NavigationLink {
+                if source == .library {
+                    LibraryAccountView(state: state)
+                } else {
+                    PoolAccountView(state: state)
+                }
+            } label: {
+                chevron
+                    .frame(width: 34, height: 58)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("管理\(source.label)账户")
+        }
+    }
+
+    private func section<Content: View>(_ title: String, footer: String? = nil,
+                                        @ViewBuilder content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 7) {
+            Text(title)
+                .font(.system(size: 13))
+                .foregroundStyle(.secondary)
+                .padding(.leading, 4)
+            VStack(spacing: 0) { content() }
+                .background(Color(uiColor: .secondarySystemGroupedBackground),
+                            in: RoundedRectangle(cornerRadius: 16))
+            if let footer {
+                Text(footer)
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+                    .padding(.leading, 4)
+            }
+        }
+    }
+
+    private var divider: some View {
+        Divider().padding(.leading, 60)
+    }
+
+    private var chevron: some View {
+        Image(systemName: "chevron.right")
+            .font(.footnote.weight(.semibold))
+            .foregroundStyle(Color(uiColor: .tertiaryLabel))
+    }
+
+    private func icon(_ name: String, _ color: Color) -> some View {
+        Image(systemName: name)
+            .font(.system(size: 15, weight: .medium))
+            .foregroundStyle(.white)
+            .frame(width: 34, height: 34)
+            .background(color, in: RoundedRectangle(cornerRadius: 9))
+    }
+
+    private func navRow(_ iconName: String, _ color: Color, _ title: String,
+                        _ value: String) -> some View {
+        HStack(spacing: 12) {
+            icon(iconName, color)
+            Text(title)
+                .font(.system(size: 16))
+                .foregroundColor(Color(uiColor: .label))
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+                .layoutPriority(1)
+            Spacer(minLength: 8)
+            Text(value)
+                .font(.system(size: 14))
+                .foregroundColor(Color(uiColor: .secondaryLabel))
+                .lineLimit(1)
+                .truncationMode(.tail)
+            chevron
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
+        .contentShape(Rectangle())
+    }
+}
+
 // MARK: 设置二级页
 
 /// 关于页（二级页）：只显版本；播放诊断日志是隐藏入口，
@@ -3519,7 +3612,7 @@ struct AboutView: View {
     }
 }
 
-/// 片池域名填写（二级页）：默认 caspool.339669.xyz，可改可恢复默认。
+/// CAS片池域名填写（二级页）：默认 caspool.339669.xyz，可改可恢复默认。
 struct PoolDomainEditView: View {
     @Binding var poolDomain: String
     @State private var text = CasPoolConfig.baseText
@@ -3528,7 +3621,7 @@ struct PoolDomainEditView: View {
 
     var body: some View {
         Form {
-            Section("片池域名") {
+            Section("域名") {
                 TextField("https://caspool.339669.xyz", text: $text)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
@@ -3553,19 +3646,19 @@ struct PoolDomainEditView: View {
                 Text(message ?? "默认 \(CasPoolConfig.defaultBase)，只填域名即可，https 可省略")
             }
         }
-        .navigationTitle("片池域名")
+        .navigationTitle("CAS片池")
         .navigationBarTitleDisplayMode(.inline)
     }
 }
 
-/// 片池账号管理：重新授权 / 退出（主页大卡点进来）。
+/// CAS片池账户管理：重新授权 / 退出（账户页箭头点进来）。
 struct PoolAccountView: View {
     @ObservedObject var state: AppState
     @State private var showAuth = false
 
     var body: some View {
         Form {
-            Section("作者池账号") {
+            Section("账户") {
                 HStack { Text("授权状态"); Spacer(); Text(state.authorAuthorized ? "已授权 · 免配额" : "未登录").foregroundStyle(.secondary) }
                 if state.authorAuthorized, state.source == .author,
                    let name = state.accountName, !name.isEmpty {
@@ -3573,7 +3666,7 @@ struct PoolAccountView: View {
                 }
             }
             Section {
-                Button(state.authorAuthorized ? "重新授权" : "登录作者池") { showAuth = true }
+                Button(state.authorAuthorized ? "重新授权" : "登录 CAS片池") { showAuth = true }
                 if state.authorAuthorized {
                     Button("退出登录", role: .destructive) {
                         Task {
@@ -3584,7 +3677,7 @@ struct PoolAccountView: View {
                 }
             }
         }
-        .navigationTitle("作者池账号")
+        .navigationTitle("CAS片池")
         .navigationBarTitleDisplayMode(.inline)
         .sheet(isPresented: $showAuth) {
             NavigationView { AuthView(state: state) }
@@ -3593,14 +3686,14 @@ struct PoolAccountView: View {
     }
 }
 
-/// CAS片库账号管理：账号/角色/配额剩余/下载开关/设备数/到期，登录与退出。
+/// CAS片库账户管理：账号/角色/配额剩余/下载开关/设备数/到期，登录与退出。
 struct LibraryAccountView: View {
     @ObservedObject var state: AppState
     @State private var showLogin = false
 
     var body: some View {
         Form {
-            Section("CAS片库账号") {
+            Section("账户") {
                 HStack {
                     Text("登录状态"); Spacer()
                     Text(state.libraryLoggedIn ? "已登录" : "未登录")
@@ -3643,10 +3736,10 @@ struct LibraryAccountView: View {
                     }
                 }
             } footer: {
-                Text("退出只清 CAS片库令牌，不影响作者池授权与天翼账号。")
+                Text("退出只清 CAS片库令牌，不影响 CAS片池授权与天翼账号。")
             }
         }
-        .navigationTitle("CAS片库账号")
+        .navigationTitle("CAS片库")
         .navigationBarTitleDisplayMode(.inline)
         .sheet(isPresented: $showLogin) {
             NavigationView { LibraryLoginView(state: state) }
@@ -3664,7 +3757,7 @@ struct LibraryDomainEditView: View {
 
     var body: some View {
         Form {
-            Section("CAS片库域名") {
+            Section("域名") {
                 TextField("https://cas.clawcloud.de", text: $text)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
@@ -3689,7 +3782,7 @@ struct LibraryDomainEditView: View {
                 Text(message ?? "默认 \(CasLibraryConfig.defaultBase)，只填域名即可，https 可省略")
             }
         }
-        .navigationTitle("CAS片库域名")
+        .navigationTitle("CAS片库")
         .navigationBarTitleDisplayMode(.inline)
     }
 }
