@@ -1449,7 +1449,7 @@ final class AVPlayerViewController: UIViewController, UIGestureRecognizerDelegat
     private func playItem(_ item: AVPlayerItem, seekTo time: TimeInterval) {
         readyTimeout?.cancel()
         statusObservation?.invalidate()
-        item.preferredForwardBufferDuration = 10
+        item.preferredForwardBufferDuration = 300
         statusObservation = item.observe(\.status, options: [.new]) { [weak self] item, _ in
             DispatchQueue.main.async {
                 guard let self, self.player.currentItem === item else { return }

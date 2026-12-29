@@ -216,7 +216,7 @@ actor CasLibraryClient {
 
     private func send(_ request: URLRequest) async throws -> (Data, URLResponse) {
         var req = request
-        req.setValue("CASPlayer/1.08 (2) (iOS)", forHTTPHeaderField: "User-Agent")
+        req.setValue("CASPlayer/1.08 (3) (iOS)", forHTTPHeaderField: "User-Agent")
         if req.value(forHTTPHeaderField: "Accept") == nil {
             req.setValue("application/json", forHTTPHeaderField: "Accept")
         }

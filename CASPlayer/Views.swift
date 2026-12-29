@@ -920,7 +920,7 @@ struct SeriesDetailView: View {
     @State private var watchdogTask: Task<Void, Never>?
     /// 1.08(2)：CAS片库周期心跳任务（30 秒），停播/暂停立即上报清状态。
     @State private var heartbeatTask: Task<Void, Never>?
-    /// 1.08(2)：拖进度目标与停滞监测。五秒直删后旧直链的新 Range
+    /// 1.08(2)：拖进度目标与停滞监测。旧直链的新 Range
     /// 请求可能被天翼拒绝，一拖就停；4 秒没落到目标就重新还原取链
     /// 并从拖动目标续播，不等 25 秒看门狗、也不回到拖动前位置。
     @State private var pendingSeekTarget: TimeInterval?
@@ -1043,13 +1043,9 @@ struct SeriesDetailView: View {
         // 点集弹出全屏播放器并强制横屏，退出回详情竖屏；详情不再内嵌播放器
         .fullScreenCover(isPresented: $showPlayer, onDismiss: {
             Orientation.portrait()
-            // 还原文件开播五秒已直删（1.08(1)），退出只清标记；直删失败的走保留时长兜底；
-            // 清正在播标记后触发过期清理（播放后触发，iOS无后台定时）。
+            // 1.08(3)：当前集播放期间保留，退出播放后直删，不留回收站。
             if let file = playingFile {
-                Task {
-                    await Cloud189.shared.clearPlayingFileId(ifMatches: file.fileId)
-                    _ = await Cloud189.shared.runCleanupOnce()
-                }
+                Task { await Cloud189.shared.deleteAfterPlayback(file) }
             }
             sleepTask?.cancel(); sleepTask = nil
             watchdogTask?.cancel(); watchdogTask = nil
@@ -1073,6 +1069,7 @@ struct SeriesDetailView: View {
             playerSourceChoices = []
             playingId = nil
             playingEntry = nil
+            playingFile = nil
             engineOverride = nil
         }) {
             // GeometryReader 取窗口尺寸（iPad 分屏/台前调度窗口≠屏幕，
@@ -2528,7 +2525,7 @@ struct SeriesDetailView: View {
             ProgressStore.clear(seriesKey: seriesKey, entryId: playingId)
             progressTick += 1
         }
-        // 切集不删上一集还原文件，按保留时长复用不重复扣额度
+        // 1.08(3)：播完连播时，play() 拿到下一集后直删上一集；无下一集走退出直删。
         let enabled = UserDefaults.standard.object(forKey: "auto_next") as? Bool ?? true
         guard enabled, let next = adjacentEpisode(offset: 1) else {
             PlaybackDiagnostics.log("真播完，无下一集或连播关，关闭播放器")
@@ -2540,7 +2537,7 @@ struct SeriesDetailView: View {
 
     /// 1.08(2)：拖进度停滞监测。先让内核原生 seek（命中缓冲最快）；
     /// 4 秒后还没落到目标附近、或落到了却没在播，判定旧直链 Range
-    /// 被拒（五秒直删后常见），重新还原取链并从拖动目标续播。
+    /// 被拒（直链失效时常见），重新还原取链并从拖动目标续播。
     /// 暂停状态下拖动且已落到目标不打扰；集尾附近不监测。
     private func handleSeek(_ rawTarget: TimeInterval) {
         guard showPlayer, playingEntry != nil, !reconnecting else { return }
@@ -2766,7 +2763,7 @@ struct SeriesDetailView: View {
             UIApplication.shared.open(url) { opened in
                 DispatchQueue.main.async {
                     if opened {
-                        Task { await Cloud189.shared.scheduleDirectDeleteAfterStart(restored) }
+                        // 外部播放期间保留当前集，避免拖进度直链被拒；过期清理兜底。
                         ProgressStore.saveLastPlayed(seriesKey: seriesKey, entry: ep)
                         selectedGroupId = targetGroup(for: ep).first?.id
                         progressTick += 1
@@ -2816,7 +2813,8 @@ struct SeriesDetailView: View {
             do { restored = try await Cloud189.shared.restoreAndPlayURL(cas) }
             catch let e as StageError { throw e }
             catch { throw StageError(stage: "天翼秒传还原", underlying: error) }
-            // 1.08(1)：开播五秒直删还原文件；直删失败才按保留时长过期清理兜底。
+            // 1.08(3)：当前集保留不删，保证拖进度和大预加载；换集后删上一集。
+            let previousFile = playingFile
             let record = ProgressStore.record(seriesKey: seriesKey, entryId: ep.id)
             startTime = resumeAt ?? ((record?.current ?? 0) > 10 ? (record?.current ?? 0) : 0)
             playURL = restored.url
@@ -2833,8 +2831,9 @@ struct SeriesDetailView: View {
             ProgressStore.saveLastPlayed(seriesKey: seriesKey, entry: ep)
             progressTick += 1
             showPlayer = true
-            // 1.08(1)：开播五秒直删还原文件（逐文件永久删，不留回收站）
-            Task { await Cloud189.shared.scheduleDirectDeleteAfterStart(restored) }
+            if let previousFile, previousFile.fileId != restored.fileId {
+                Task { await Cloud189.shared.deleteAfterPlayback(previousFile) }
+            }
             if item.isLibrary {
                 // 1.08(2)：周期心跳+停播上报，后台状态实时跟随本设备
                 startHeartbeat(itemId: ep.id)

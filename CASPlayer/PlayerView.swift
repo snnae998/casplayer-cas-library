@@ -79,7 +79,7 @@ final class PlayerControl: ObservableObject {
     var onNext: (() -> Bool)?
     var onPrevious: (() -> Bool)?
     var onStop: (() -> Void)?
-    /// 1.08(2)：用户拖进度通知上层。五秒直删后旧直链的新 Range 请求
+    /// 1.08(2)：用户拖进度通知上层。旧直链的新 Range 请求
     /// 可能被天翼拒绝，上层据此监测是否落到目标、停滞则重新还原取链。
     var onSeek: ((TimeInterval) -> Void)?
     private var nowTitle = ""
@@ -490,10 +490,9 @@ final class KSPlayerViewController: UIViewController, UIGestureRecognizerDelegat
         let options = KSOptions()
         options.hardwareDecode = true
         options.userAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36"
-        // 预加载 10 秒：小范围拖动尽量命中缓冲；远距离拖动靠上层
-        // seek 停滞监测重新还原取链（直删后旧直链 Range 可能被拒）。
-        options.preferredForwardBufferDuration = 10
-        options.maxBufferDuration = 30
+        // 1.08(3) 大预加载：持续往前下载，拖进度尽量命中已缓冲范围。
+        options.preferredForwardBufferDuration = 300
+        options.maxBufferDuration = 600
         // 字幕默认开关（设置页，默认开）
         options.autoSelectEmbedSubtitle =
             UserDefaults.standard.object(forKey: "subtitle_default") as? Bool ?? true
