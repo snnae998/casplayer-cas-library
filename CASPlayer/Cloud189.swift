@@ -342,6 +342,26 @@ actor Cloud189 {
         Task { await self.performDirectDelete(file) }
     }
 
+    private func performDirectDelete(_ file: RestoredFile) async {
+        defer { directDeleteScheduled.remove(file.fileId) }
+        var lastError: Error?
+        for attempt in 0..<3 {
+            do {
+                try await deleteDirect(fileId: file.fileId, fileName: file.fileName,
+                                       folderId: file.folderId)
+                RestoreRecordStore.removeByFileId(file.fileId)
+                clearPlayingFileId(ifMatches: file.fileId)
+                return
+            } catch {
+                lastError = error
+                if attempt < 2 {
+                    try? await Task.sleep(nanoseconds: UInt64(attempt + 1) * 2_000_000_000)
+                }
+            }
+        }
+        print("CASPlayer direct-delete failed file=\(file.fileId): \(lastError?.localizedDescription ?? "")")
+    }
+
     /// 逐文件永久删除：DELETE + CLEAR_RECYCLE（同一 taskInfos）。
     func deleteDirect(fileId: String, fileName: String, folderId: String) async throws {
         try await ensureLogin()
