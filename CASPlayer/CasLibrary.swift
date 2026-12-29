@@ -216,7 +216,7 @@ actor CasLibraryClient {
 
     private func send(_ request: URLRequest) async throws -> (Data, URLResponse) {
         var req = request
-        req.setValue("CASPlayer/1.08 (iOS)", forHTTPHeaderField: "User-Agent")
+        req.setValue("CASPlayer/1.08 (2) (iOS)", forHTTPHeaderField: "User-Agent")
         if req.value(forHTTPHeaderField: "Accept") == nil {
             req.setValue("application/json", forHTTPHeaderField: "Accept")
         }
@@ -414,10 +414,17 @@ actor CasLibraryClient {
                        md5: md5, sliceMd5: slice)
     }
 
-    /// 播放心跳（可选）：只报正在播哪集，失败静默，绝不影响播放。
-    func heartbeat(itemId: Int) async {
+    /// 1.08(2) 播放心跳：playing/paused/stopped 都报，失败静默，
+    /// 绝不影响播放。服务端按本设备会话记状态，stopped 立即清后台显示。
+    func heartbeat(itemId: Int, state: String = "playing",
+                   positionSeconds: TimeInterval = 0) async {
+        var body: [String: Any] = ["item_id": itemId, "device_id": deviceID,
+                                   "state": state]
+        if positionSeconds > 0 {
+            body["position_ticks"] = Int(positionSeconds * 10_000_000)
+        }
         _ = try? await authedJSON("/api/app/v1/playback/heartbeat", method: "POST",
-                                  body: ["item_id": itemId, "device_id": deviceID])
+                                  body: body)
     }
 
     // MARK: 解析

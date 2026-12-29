@@ -918,6 +918,8 @@ struct SeriesDetailView: View {
     @State private var reconnectBaseTime: TimeInterval = 0
     @State private var reconnecting = false
     @State private var watchdogTask: Task<Void, Never>?
+    /// 1.08(2)：CAS片库周期心跳任务（30 秒），停播/暂停立即上报清状态。
+    @State private var heartbeatTask: Task<Void, Never>?
     @State private var lastAdvanceAt = Date()
     @State private var lastAdvanceCurrent: TimeInterval = 0
     @State private var startTime: TimeInterval = 0
@@ -1022,6 +1024,17 @@ struct SeriesDetailView: View {
             detailScroll(width: geo.size.width, height: geo.size.height)
                 .navigationBarHidden(true)
         }
+        // 1.08(2)：暂停/恢复立即上报，后台状态跟随真实播放状态
+        .onChange(of: playerControl.isPlaying) { playing in
+            guard item.isLibrary, showPlayer, let playingId else { return }
+            let pos = playerControl.current
+            Task {
+                await CasLibraryClient.shared.heartbeat(
+                    itemId: playingId,
+                    state: playing ? "playing" : "paused",
+                    positionSeconds: pos)
+            }
+        }
         // 点集弹出全屏播放器并强制横屏，退出回详情竖屏；详情不再内嵌播放器
         .fullScreenCover(isPresented: $showPlayer, onDismiss: {
             Orientation.portrait()
@@ -1035,6 +1048,14 @@ struct SeriesDetailView: View {
             }
             sleepTask?.cancel(); sleepTask = nil
             watchdogTask?.cancel(); watchdogTask = nil
+            // 1.08(2)：非 closePlayer 路径关闭也报 stopped（重复上报无害）
+            heartbeatTask?.cancel(); heartbeatTask = nil
+            if item.isLibrary, let playingId {
+                Task {
+                    await CasLibraryClient.shared.heartbeat(
+                        itemId: playingId, state: "stopped")
+                }
+            }
             reconnectAttempts = 0
             reconnecting = false
             PlaybackDiagnostics.log("播放器关闭")
@@ -1232,8 +1253,33 @@ struct SeriesDetailView: View {
                                current: playerControl.current, total: playerControl.total)
             progressTick += 1
         }
+        // 1.08(2)：关播放立即报 stopped，后台马上变空闲，不等有效期过期
+        heartbeatTask?.cancel(); heartbeatTask = nil
+        if item.isLibrary, let playingId {
+            let pos = playerControl.current
+            Task {
+                await CasLibraryClient.shared.heartbeat(
+                    itemId: playingId, state: "stopped", positionSeconds: pos)
+            }
+        }
         Orientation.portrait()
         showPlayer = false
+    }
+
+    /// 1.08(2)：周期心跳。开播立即报一次，之后每 30 秒续报；
+    /// 暂停时报 paused（服务端清显示），恢复由 onChange 立即报 playing。
+    private func startHeartbeat(itemId: Int) {
+        heartbeatTask?.cancel()
+        heartbeatTask = Task {
+            while !Task.isCancelled {
+                let playing = playerControl.isPlaying
+                await CasLibraryClient.shared.heartbeat(
+                    itemId: itemId,
+                    state: playing ? "playing" : "paused",
+                    positionSeconds: playerControl.current)
+                try? await Task.sleep(nanoseconds: 30_000_000_000)
+            }
+        }
     }
 
     // MARK: - mpv 底栏（1.02 风格：播放/进度/时间/倍速/字幕/音轨）
@@ -2721,8 +2767,8 @@ struct SeriesDetailView: View {
             // 1.08(1)：开播五秒直删还原文件（逐文件永久删，不留回收站）
             Task { await Cloud189.shared.scheduleDirectDeleteAfterStart(restored) }
             if item.isLibrary {
-                // 播放心跳（可选）：只报状态，失败不影响播放
-                Task { await CasLibraryClient.shared.heartbeat(itemId: ep.id) }
+                // 1.08(2)：周期心跳+停播上报，后台状态实时跟随本设备
+                startHeartbeat(itemId: ep.id)
             }
             lastAdvanceAt = Date()
             lastAdvanceCurrent = startTime
