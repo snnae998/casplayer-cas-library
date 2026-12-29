@@ -51,6 +51,7 @@ final class PlayerControl: ObservableObject {
     }
     func seek(to time: TimeInterval) {
         PlaybackDiagnostics.log("控件 seek \(Int(current))s -> \(Int(time))s")
+        onSeek?(time)
         vc?.seekPlayback(to: time)
         current = time
         updateNowPlaying(force: true)
@@ -78,6 +79,9 @@ final class PlayerControl: ObservableObject {
     var onNext: (() -> Bool)?
     var onPrevious: (() -> Bool)?
     var onStop: (() -> Void)?
+    /// 1.08(2)：用户拖进度通知上层。五秒直删后旧直链的新 Range 请求
+    /// 可能被天翼拒绝，上层据此监测是否落到目标、停滞则重新还原取链。
+    var onSeek: ((TimeInterval) -> Void)?
     private var nowTitle = ""
     private var nowArtwork: UIImage?
     private var integrationActive = false
@@ -254,6 +258,7 @@ struct PlayerView: UIViewControllerRepresentable {
     var onNext: (() -> Bool)? = nil
     var onPrevious: (() -> Bool)? = nil
     var onStop: (() -> Void)? = nil
+    var onSeek: ((TimeInterval) -> Void)? = nil
     /// 本集强制内核（系统 AV 回退 KS 时上层置位，配合 .id 重建）。
     var engineOverride: String? = nil
     var onEngineSwitch: ((String, String) -> Void)? = nil
@@ -290,6 +295,7 @@ struct PlayerView: UIViewControllerRepresentable {
         control?.onNext = onNext
         control?.onPrevious = onPrevious
         control?.onStop = onStop
+        control?.onSeek = onSeek
         control?.activateSystemIntegration(title: title, artwork: artwork)
     }
 
@@ -368,6 +374,8 @@ final class KSPlayerViewController: UIViewController, UIGestureRecognizerDelegat
             self?.control?.noteTime(current: current, total: total)
         }
         playerView.onPlaying = { [weak self] playing in self?.control?.notePlaying(playing) }
+        // KS 自带进度条/手势 seek 不走 PlayerControl.seek，单独透传上层监测停滞
+        playerView.onSeek = { [weak self] target in self?.control?.onSeek?(target) }
 
         // KSPlayer 自带长按倍速手势（0.5s 触发、写死 2.0、松手恢复它记的
         // originalPlaybackRate）必须关掉：它与下面我们自己的长按（0.45s 触发）
@@ -482,7 +490,9 @@ final class KSPlayerViewController: UIViewController, UIGestureRecognizerDelegat
         let options = KSOptions()
         options.hardwareDecode = true
         options.userAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36"
-        options.preferredForwardBufferDuration = 3
+        // 预加载 10 秒：小范围拖动尽量命中缓冲；远距离拖动靠上层
+        // seek 停滞监测重新还原取链（直删后旧直链 Range 可能被拒）。
+        options.preferredForwardBufferDuration = 10
         options.maxBufferDuration = 30
         // 字幕默认开关（设置页，默认开）
         options.autoSelectEmbedSubtitle =
@@ -521,7 +531,11 @@ final class KSPlayerViewController: UIViewController, UIGestureRecognizerDelegat
 
     func resumePlayback() { PlaybackAudioSession.activate(); playerView.play() }
     func pausePlayback() { playerView.pause() }
-    func seekPlayback(to time: TimeInterval) { playerView.seek(time: time) { _ in } }
+    func seekPlayback(to time: TimeInterval) {
+        // PlayerControl.seek 已通知上层，这次内部 seek 不重复通知
+        playerView.suppressNextSeekCallback = true
+        playerView.seek(time: time) { _ in }
+    }
     func setPlaybackRate(_ rate: Float) { playerView.setRate(rate) }
 
     func audioTrackList() -> [(name: String, enabled: Bool)] {
@@ -656,6 +670,19 @@ final class ProgressPlayerView: IOSVideoPlayerView {
     var onError: (() -> Void)?
     var onTime: ((TimeInterval, TimeInterval) -> Void)?
     var onPlaying: ((Bool) -> Void)?
+    /// KS 自带进度条/手势 seek 通知（1.08(2) 拖进度停滞监测）。
+    var onSeek: ((TimeInterval) -> Void)?
+    var suppressNextSeekCallback = false
+
+    override func seek(time: TimeInterval, completion: @escaping ((Bool) -> Void)) {
+        if suppressNextSeekCallback {
+            suppressNextSeekCallback = false
+        } else {
+            PlaybackDiagnostics.log("KS seek -> \(Int(time))s")
+            onSeek?(time)
+        }
+        super.seek(time: time, completion: completion)
+    }
 
     // 1.02 式：KSPlayer 自带顶/底控件照常显示。
 

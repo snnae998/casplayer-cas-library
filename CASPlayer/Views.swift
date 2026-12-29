@@ -920,6 +920,11 @@ struct SeriesDetailView: View {
     @State private var watchdogTask: Task<Void, Never>?
     /// 1.08(2)：CAS片库周期心跳任务（30 秒），停播/暂停立即上报清状态。
     @State private var heartbeatTask: Task<Void, Never>?
+    /// 1.08(2)：拖进度目标与停滞监测。五秒直删后旧直链的新 Range
+    /// 请求可能被天翼拒绝，一拖就停；4 秒没落到目标就重新还原取链
+    /// 并从拖动目标续播，不等 25 秒看门狗、也不回到拖动前位置。
+    @State private var pendingSeekTarget: TimeInterval?
+    @State private var seekRecoveryTask: Task<Void, Never>?
     @State private var lastAdvanceAt = Date()
     @State private var lastAdvanceCurrent: TimeInterval = 0
     @State private var startTime: TimeInterval = 0
@@ -1048,6 +1053,8 @@ struct SeriesDetailView: View {
             }
             sleepTask?.cancel(); sleepTask = nil
             watchdogTask?.cancel(); watchdogTask = nil
+            seekRecoveryTask?.cancel(); seekRecoveryTask = nil
+            pendingSeekTarget = nil
             // 1.08(2)：非 closePlayer 路径关闭也报 stopped（重复上报无害）
             heartbeatTask?.cancel(); heartbeatTask = nil
             if item.isLibrary, let playingId {
@@ -1106,6 +1113,12 @@ struct SeriesDetailView: View {
                                        ProgressStore.save(seriesKey: seriesKey, entryId: playingId,
                                                           current: current, total: total)
                                    }
+                                   // 拖进度已落到目标附近：取消停滞监测
+                                   if let target = pendingSeekTarget,
+                                      current >= target - 2, current <= target + 15 {
+                                       pendingSeekTarget = nil
+                                       seekRecoveryTask?.cancel(); seekRecoveryTask = nil
+                                   }
                                },
                                onEnded: { playNextIfEnabled() },
                                onError: { reconnectAfterLinkError() },
@@ -1120,6 +1133,7 @@ struct SeriesDetailView: View {
                                    Task { await play(target) }; return true
                                },
                                onStop: { closePlayer() },
+                               onSeek: { target in handleSeek(target) },
                                engineOverride: engineOverride,
                                onEngineSwitch: { engine, message in
                                    PlaybackDiagnostics.log("切内核触发 ->\(engine)：\(message)")
@@ -1253,6 +1267,8 @@ struct SeriesDetailView: View {
                                current: playerControl.current, total: playerControl.total)
             progressTick += 1
         }
+        seekRecoveryTask?.cancel(); seekRecoveryTask = nil
+        pendingSeekTarget = nil
         // 1.08(2)：关播放立即报 stopped，后台马上变空闲，不等有效期过期
         heartbeatTask?.cancel(); heartbeatTask = nil
         if item.isLibrary, let playingId {
@@ -2522,10 +2538,59 @@ struct SeriesDetailView: View {
         Task { await play(next) }
     }
 
+    /// 1.08(2)：拖进度停滞监测。先让内核原生 seek（命中缓冲最快）；
+    /// 4 秒后还没落到目标附近、或落到了却没在播，判定旧直链 Range
+    /// 被拒（五秒直删后常见），重新还原取链并从拖动目标续播。
+    /// 暂停状态下拖动且已落到目标不打扰；集尾附近不监测。
+    private func handleSeek(_ rawTarget: TimeInterval) {
+        guard showPlayer, playingEntry != nil, !reconnecting else { return }
+        let target = max(0, rawTarget)
+        let total = playerControl.total
+        seekRecoveryTask?.cancel(); seekRecoveryTask = nil
+        if total > 0, target >= total - 15 {
+            pendingSeekTarget = nil
+            return
+        }
+        let wasPlaying = playerControl.isPlaying
+        pendingSeekTarget = target
+        PlaybackDiagnostics.log("拖进度监测 目标=\(Int(target))s 播放中=\(wasPlaying)")
+        seekRecoveryTask = Task {
+            try? await Task.sleep(nanoseconds: 4_000_000_000)
+            guard !Task.isCancelled, showPlayer, !reconnecting,
+                  pendingSeekTarget == target else { return }
+            let current = playerControl.current
+            let landed = current >= target - 2 && current <= target + 15
+            if landed, !wasPlaying {
+                pendingSeekTarget = nil
+                seekRecoveryTask = nil
+                PlaybackDiagnostics.log("拖进度已落地（暂停） 当前=\(Int(current))s")
+                return
+            }
+            if landed, playerControl.isPlaying {
+                // 控件 seek 会先把 current 写成目标，不能只看位置：
+                // 再观察 2 秒进度是否真推进，冻住仍按停滞处理。
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+                guard !Task.isCancelled, showPlayer, !reconnecting,
+                      pendingSeekTarget == target else { return }
+                if playerControl.current > current + 0.5 {
+                    pendingSeekTarget = nil
+                    seekRecoveryTask = nil
+                    PlaybackDiagnostics.log("拖进度已落地并推进 当前=\(Int(playerControl.current))s")
+                    return
+                }
+            }
+            PlaybackDiagnostics.log("拖进度停滞 当前=\(Int(current))s 目标=\(Int(target))s 播放中=\(playerControl.isPlaying)，重新还原取链")
+            playerNotice = "拖进度后直链中断，正在重新还原取链…"
+            reconnectAfterLinkError(reason: "拖进度停滞", resumeAt: target)
+        }
+    }
+
     /// 直链断了（seek 重连/CDN 拒 Range/卡死看门狗）：自动重新还原取链续播。
     /// 可重复触发（旧版同一集只一次，第二次断播卡死）；防死循环靠
     /// 次数上限+退避，进度推进 30 秒后计数清零（见 onProgress）。
-    private func reconnectAfterLinkError(reason: String = "断流") {
+    /// resumeAt 优先（拖进度目标），其次未完成的拖进度目标，最后真实进度。
+    private func reconnectAfterLinkError(reason: String = "断流",
+                                         resumeAt: TimeInterval? = nil) {
         guard let ep = playingEntry, showPlayer else {
             PlaybackDiagnostics.log("重连触发被忽略（无正在播条目）原因=\(reason)")
             return
@@ -2539,11 +2604,13 @@ struct SeriesDetailView: View {
             playerNotice = "多次重连失败，请退出重试"
             return
         }
+        let resume = resumeAt ?? pendingSeekTarget ?? lastPlayTime
+        seekRecoveryTask?.cancel(); seekRecoveryTask = nil
+        pendingSeekTarget = nil
         reconnectAttempts += 1
-        reconnectBaseTime = lastPlayTime
+        reconnectBaseTime = resume
         reconnecting = true
         let attempt = reconnectAttempts
-        let resume = lastPlayTime
         PlaybackDiagnostics.log("断流重连触发 第\(attempt)次 原因=\(reason) 续播点=\(Int(resume))s 集=\(episodeShort(ep))")
         errorText = "直链中断，正在重新还原取链…"
         playerNotice = errorText
@@ -2727,6 +2794,8 @@ struct SeriesDetailView: View {
         if !isReconnect {
             reconnectAttempts = 0
             reconnecting = false
+            seekRecoveryTask?.cancel(); seekRecoveryTask = nil
+            pendingSeekTarget = nil
         }
         PlaybackDiagnostics.log("准备播放 集=\(episodeShort(ep)) 重连=\(isReconnect) 续播点=\(resumeAt.map { Int($0) } ?? -1)")
         if ep.id != playingId { engineOverride = nil }
