@@ -581,6 +581,10 @@ actor CasLibraryClient {
                                   mediaType: mediaType)
             item.source = MediaSource.library.rawValue
             item.libraryId = libraryId
+            item.categoryLabel = str(d, ["category_label", "category"])
+            item.score = (d["vote_average"] as? NSNumber)?.doubleValue
+                ?? (d["score"] as? NSNumber)?.doubleValue
+                ?? str(d, ["rating"]).flatMap(Double.init)
             return item
         }
         let rawIds = dicts.compactMap { d in int(d, ["id"]).map { "lib-\($0)" } }
