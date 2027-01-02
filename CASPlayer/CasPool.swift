@@ -73,11 +73,94 @@ struct SeriesItem: Identifiable, Hashable, Codable {
     /// "movie" / "tv"：详情接口靠它区分同 tmdb_id 的电影与剧集
     /// （安卓 seriesDetail(tmdbId, mediaType, season) 实证），缺失为 nil。
     var mediaType: String? = nil
+    /// 目录接口分类标签（category_label，如国产剧/国漫/华语电影/纪录片）；
+    /// 首页分类行靠它分组，接口没给为 nil（旧收藏解码同样为 nil）。
+    var categoryLabel: String? = nil
+    /// 目录接口评分（vote_average/score/rating，接口给了才有）；首页轮播展示。
+    var score: Double? = nil
+
     /// 片源标记（双片源）：nil/"author" = 作者池，"library" = CAS片库。
     /// 旧收藏数据无此字段，解码为 nil 按作者池走，不受影响。
     var source: String? = nil
     /// CAS片库作品 id（详情 /shows/{id} 用）；作者池条目为 nil。
     var libraryId: Int? = nil
+
+    /// 分类中文名：接口 category/category_label 给的是代码
+    /// （如 anime_cn），绝不把原始代码显示给用户。映射表来自
+    /// 作者安卓包实证的代码全集；认不出的返回 nil 不乱分。
+    var displayCategory: String? { CategoryMap.name(for: categoryLabel) }
+
+    /// 首页大分类：按中文分类归组，标签缺失时按 media_type 兜底。
+    var homeCategory: String {
+        switch displayCategory {
+        case "国产剧", "欧美剧", "日韩剧": return "电视剧"
+        case "国漫", "日番", "儿童动漫", "其他动漫": return "动漫"
+        case "华语电影", "欧美电影", "动画电影": return "电影"
+        case "纪录片": return "纪录片"
+        case "综艺": return "综艺"
+        default: return mediaType == "movie" ? "电影" : "电视剧"
+        }
+    }
+}
+
+/// 作者池分类代码全集（安卓包 dex 实证）→ 中文名。
+/// 首页归组、我的媒体点进、资源库筛选、轮播副标题全部共用
+/// 这一套，口径一致，不再出现卡片有数点进没数据。
+enum CategoryMap {
+    static let table: [String: String] = [
+        "drama_cn": "国产剧",
+        "drama_west": "欧美剧",
+        "drama_jpkr": "日韩剧",
+        "anime_cn": "国漫",
+        "anime_jp": "日番",
+        "anime_kids": "儿童动漫",
+        "anime_other": "其他动漫",
+        "movie_zh": "华语电影",
+        "movie_foreign": "欧美电影",
+        "movie_animation": "动画电影",
+        "tv_documentary": "纪录片",
+        "tv_variety": "综艺",
+        // 接口也可能直接给中文名/别名，一并认
+        "国产剧": "国产剧", "国产剧集": "国产剧",
+        "欧美剧": "欧美剧", "欧美剧集": "欧美剧",
+        "日韩剧": "日韩剧", "日韩剧集": "日韩剧", "韩剧": "日韩剧",
+        "国漫": "国漫", "国产动漫": "国漫",
+        "日番": "日番", "日漫": "日番",
+        "儿童": "儿童动漫", "儿童动漫": "儿童动漫",
+        "其他动漫": "其他动漫",
+        "华语电影": "华语电影", "国产电影": "华语电影",
+        "欧美电影": "欧美电影", "外语电影": "欧美电影",
+        "动画电影": "动画电影", "动漫电影": "动画电影",
+        "纪录片": "纪录片",
+        "综艺": "综艺",
+    ]
+
+    static func name(for raw: String?) -> String? {
+        guard let raw = raw?.trimmingCharacters(in: .whitespaces),
+              !raw.isEmpty else { return nil }
+        if let hit = table[raw] ?? table[raw.lowercased()] { return hit }
+        // 未知代码按词根容错，认不出返回 nil，绝不显示原始代码
+        let t = raw.lowercased()
+        if t.contains("documentary") || t.contains("纪录") { return "纪录片" }
+        if t.contains("variety") || t.contains("综艺") { return "综艺" }
+        if t.contains("anime") || t.contains("动漫") || t.contains("动画") {
+            if t.contains("movie") || t.contains("电影") { return "动画电影" }
+            if t.contains("jp") || t.contains("ja") || t.contains("日") { return "日番" }
+            if t.contains("kid") || t.contains("儿童") { return "儿童动漫" }
+            if t.contains("cn") || t.contains("国") { return "国漫" }
+            return "其他动漫"
+        }
+        if t.contains("movie") || t.contains("film") || t.contains("电影") {
+            return (t.contains("zh") || t.contains("cn") || t.contains("华语")
+                    || t.contains("国产")) ? "华语电影" : "欧美电影"
+        }
+        if t.contains("drama") || t.contains("tv") || t.contains("剧") {
+            if t.contains("jpkr") || t.contains("kr") || t.contains("韩") { return "日韩剧" }
+            if t.contains("west") || t.contains("欧美") { return "欧美剧" }
+            if t.contains("cn") || t.contains("国产") { return "国产剧" }
+        }
+        return nil
+    }
 }
 
 struct EpisodeEntry: Identifiable, Hashable {
@@ -95,6 +178,13 @@ struct EpisodeEntry: Identifiable, Hashable {
 }
 
 /// 详情元数据：池子给什么用什么，缺失字段为 nil，UI 隐藏对应行，不编造。
+struct CastMember: Identifiable, Hashable {
+    var id: String { name + "|" + (character ?? "") }
+    var name: String
+    var character: String? = nil
+    var profileURL: URL? = nil
+}
+
 struct SeriesMeta {
     var title: String = ""
     var backdropURL: URL? = nil
@@ -110,6 +200,7 @@ struct SeriesMeta {
     var episodeCount: Int? = nil
     var seasonCount: Int? = nil
     var isMovie: Bool = false
+    var cast: [CastMember] = []
 }
 
 struct CasFile {
@@ -482,6 +573,20 @@ actor CasPool {
         let respType = str(seriesDict, ["media_type", "kind"]) ?? str(root, ["media_type", "kind"])
         meta.isMovie = (respType ?? usedType) == "movie"
             || (meta.category?.hasPrefix("movie") ?? false)
+        // 演职人员：作者接口若带 cast/credits/actors 就解析，没有则留空走 TMDB 补充
+        let castRaw = (seriesDict["cast"] as? [Any])
+            ?? ((seriesDict["credits"] as? [String: Any])?["cast"] as? [Any])
+            ?? (seriesDict["actors"] as? [Any])
+            ?? (root["cast"] as? [Any])
+            ?? ((root["credits"] as? [String: Any])?["cast"] as? [Any])
+            ?? []
+        meta.cast = castRaw.compactMap { v -> CastMember? in
+            guard let d = v as? [String: Any],
+                  let name = str(d, ["name", "actor_name", "original_name"]) else { return nil }
+            let character = str(d, ["character", "role", "character_name"])
+            let profile = urlValue(d, ["profile_url", "profile_path", "avatar_url", "image_url", "photo_url"])
+            return CastMember(name: name, character: character, profileURL: profile)
+        }
         // 详情按季返回：根字段 season 是本次返回的季，seasons 是全部季
         // 列表，episodes 只有该季的集。不带 season 参数时服务端默认给
         // seasons 的第一季——带第 0 季特别篇的剧（如动漫《遮天》seasons
@@ -697,13 +802,18 @@ actor CasPool {
             } else if let c = int(d, ["episodes_with_source", "episode_count", "total_episodes"]) {
                 parts.append("\(c) 集")
             }
-            if let cat = str(d, ["category_label"]) { parts.append(cat) }
-            return SeriesItem(id: rawId, tmdbId: tmdb, title: title, posterURL: poster,
+            if let cat = CategoryMap.name(for: str(d, ["category_label", "category"])) { parts.append(cat) }
+            var item = SeriesItem(id: rawId, tmdbId: tmdb, title: title, posterURL: poster,
                               subtitle: parts.joined(separator: " · "),
                               episodeCount: int(d, ["episodes_with_source", "episode_count", "total_episodes"]),
                               year: str(d, ["year"]) ?? int(d, ["year"]).map(String.init),
                               inPool: inPool, episodesWithSource: withSource,
                               mediaType: mediaType)
+            item.categoryLabel = str(d, ["category_label", "category"])
+            item.score = (d["vote_average"] as? NSNumber)?.doubleValue
+                ?? (d["score"] as? NSNumber)?.doubleValue
+                ?? str(d, ["rating"]).flatMap(Double.init)
+            return item
         }
         // rawCount/rawIds 是过滤前的条目：整页为空即到末页；rawIds 供上层
         // 做重复页检测（page 参数不被认/末页钳制时每页返回同一页）

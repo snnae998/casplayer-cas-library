@@ -1,4 +1,5 @@
 import SwiftUI
+import Combine
 import AVKit
 import UIKit
 
@@ -145,9 +146,14 @@ struct ContentView: View {
             .tabItem { Label("首页", systemImage: "house") }
 
             NavigationView {
-                FavoritesView()
+                LibraryView(state: state)
             }
-            .tabItem { Label("收藏", systemImage: "heart") }
+            .tabItem { Label("资源库", systemImage: "square.grid.2x2") }
+
+            NavigationView {
+                RecordsView(state: state)
+            }
+            .tabItem { Label("记录", systemImage: "clock.arrow.circlepath") }
 
             NavigationView {
                 SearchView(state: state)
@@ -161,6 +167,7 @@ struct ContentView: View {
         }
         .navigationViewStyle(.stack)
         .tint(.primary)
+        .onAppear { UITabBar.appearance().tintColor = .systemOrange }
         .preferredColorScheme(appearanceMode == "light" ? .light
                               : (appearanceMode == "dark" ? .dark : nil))
         .task { await state.refresh() }
@@ -204,25 +211,41 @@ enum FavoritesStore {
 struct PosterCard: View {
     let item: SeriesItem
 
+    /// Sen 式卡下副行：年份 · 集数（电影只露年份）
+    private var posterSubtitle: String {
+        var parts: [String] = []
+        if let year = item.year { parts.append(year) }
+        if item.mediaType != "movie", let count = item.episodeCount, count > 0 {
+            parts.append("\(count) 集")
+        }
+        return parts.isEmpty ? item.subtitle : parts.joined(separator: " · ")
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
-            ZStack(alignment: .topTrailing) {
+            ZStack(alignment: .bottomTrailing) {
                 AdaptiveRemoteImage(url: item.posterURL, aspect: 2.0/3.0)
-                if let count = item.episodeCount {
-                    Text("\(count)")
-                        .font(.system(size: 10, weight: .medium))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 6).padding(.vertical, 2)
-                        .background(Color.black.opacity(0.45), in: Capsule())
-                        .padding(5)
+                // Sen 式右下评分角标
+                if let score = item.score, score > 0 {
+                    HStack(spacing: 2) {
+                        Image(systemName: "star.fill")
+                            .font(.system(size: 8))
+                            .foregroundStyle(.orange)
+                        Text(String(format: "%.1f", score))
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(.white)
+                    }
+                    .padding(.horizontal, 6).padding(.vertical, 2)
+                    .background(Color.black.opacity(0.55), in: Capsule())
+                    .padding(5)
                 }
             }
-            .clipShape(RoundedRectangle(cornerRadius: 10))
+            .clipShape(RoundedRectangle(cornerRadius: 12))
             Text(item.title)
                 .font(.system(size: 13))
                 .lineLimit(2)
                 .foregroundStyle(.primary)
-            Text(item.year ?? item.subtitle)
+            Text(posterSubtitle)
                 .font(.system(size: 11))
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
@@ -238,7 +261,7 @@ struct FavoritesView: View {
     }
 
     var body: some View {
-        ScrollView {
+        ScrollView(showsIndicators: false) {
             Color.clear.frame(height: 0).scrollOffsetMarker
             if items.isEmpty {
                 VStack(spacing: 12) {
@@ -288,7 +311,7 @@ struct SearchView: View {
     }
 
     var body: some View {
-        ScrollView {
+        ScrollView(showsIndicators: false) {
             Color.clear.frame(height: 0).scrollOffsetMarker
             VStack(alignment: .leading, spacing: 16) {
                 if !state.authorized {
@@ -495,8 +518,6 @@ struct LoginPromptCard: View {
 
 // MARK: CAS片库登录
 
-/// CAS片库账号密码登录：只记用户名不记密码；账号开了两步验证时
-/// 服务端回 totp_required，弹窗输入验证码后自动带码重试。
 struct LibraryLoginView: View {
     @ObservedObject var state: AppState
     @Environment(\.dismiss) private var dismiss
@@ -677,17 +698,36 @@ struct CatalogView: View {
     @State private var seenRawIds: Set<String> = []
     @State private var lastPageSignature: String?
     @State private var noFreshPages = 0
+    /// 首页底色跟随轮播图氛围色（Sen 式），由 HomeHero 回报
+    /// 唯一背景色状态（home10 方案）：轮播渐变终点与
+    /// 页面背景引用同一变量，切换同动画事务同步过渡
+    @State private var currentBackground: Color = Color(uiColor: .systemBackground)
+    /// Sen 式炫彩背景（home12）：整页背景是当前轮播图的模糊版，
+    /// 海报下沿用遮罩渐隐融进模糊底，像素同源无色差接缝；
+    /// 不靠取色实色底（Sen 脱壳包无取色符号，有 colorfulBg/
+    /// BlurCoverView/DetailMaskView/reverseMask）。
+    @State private var heroIndex = 0
+    @State private var heroDragX: CGFloat = 0
+    @State private var heroURLs: [URL?] = []
+    @Environment(\.colorScheme) private var catalogColorScheme
+    /// 后台全量拉取进行中（防重入）：数字按全量总数显示
+    @State private var loadingAll = false
+    /// 全量拉取已结束（成功或兜底）：数字必须显示，不再无限占位
+    @State private var catalogSettled = false
+    private var catalogComplete: Bool { !hasMore || catalogSettled }
 
     private var columns: [GridItem] {
         [GridItem(.adaptive(minimum: hSizeClass == .regular ? 136 : 104), spacing: 12)]
     }
 
     var body: some View {
-        ScrollView {
+        ScrollView(showsIndicators: false) {
+          VStack(spacing: 0) {
             Color.clear.frame(height: 0).scrollOffsetMarker
             if !state.authorized {
                 LoginPromptCard(state: state)
-                    .padding([.horizontal, .top])
+                    .padding(.horizontal)
+                    .padding(.top, 54)
             }
             if let errorText {
                 VStack(spacing: 10) {
@@ -701,59 +741,21 @@ struct CatalogView: View {
                 }
                 .padding()
             }
-            LazyVGrid(columns: columns, spacing: 16) {
-                ForEach(items) { item in
-                    NavigationLink(destination: SeriesDetailView(item: item)) {
-                        VStack(alignment: .leading, spacing: 5) {
-                            AdaptiveRemoteImage(url: item.posterURL, aspect: 2.0/3.0)
-                            .clipShape(RoundedRectangle(cornerRadius: 10))
-                            Text(item.title)
-                                .font(.system(size: 13))
-                                .lineLimit(2)
-                                .foregroundStyle(.primary)
-                            if !item.subtitle.isEmpty {
-                                Text(item.subtitle)
-                                    .font(.system(size: 11))
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(1)
-                            }
-                        }
-                    }
-                    .buttonStyle(.plain)
-                    .onAppear {
-                        // 边滑边加载：滑到距底部约 3 行就续拉下一页，
-                        // 不等滑到最后一项才开始等
-                        if hasMore, !searching, !loading,
-                           let idx = items.firstIndex(of: item),
-                           idx >= items.count - 9 {
-                            Task { await loadNext() }
-                        }
-                    }
-                }
+            if !items.isEmpty {
+                homeSections
+                    .padLimitedWidth(1024)
             }
-            .padding()
-            .padLimitedWidth(1024)
-            if loading {
-                VStack(spacing: 8) {
-                    ProgressView()
-                    if !items.isEmpty {
-                        Text("已加载 \(items.count) 部，正在继续加载…")
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                .padding()
-            } else if !items.isEmpty && !searching {
-                // 计数随增量加载更新；拉完后显示最终对账
-                Text(hasMore ? "已加载 \(items.count) 部 · 继续下滑加载更多" : reconcileText)
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-                    .padding(.bottom)
+            if loading && items.isEmpty {
+                ProgressView().padding()
             }
+          }
         }
         .scrollTopBar("首页")
-        .background(Color(uiColor: .systemBackground))
+        .background(heroBlurBackground.ignoresSafeArea(.all))
+        // 底色与轮播遮罩终点共用同一过渡色（home10 同步过渡）
         .navigationTitle("首页")
+        .navigationBarHidden(true)
+        .ignoresSafeArea(edges: [.top, .leading, .trailing])
         .refreshable {
             items = []
             page = 1
@@ -766,10 +768,12 @@ struct CatalogView: View {
             seenRawIds = []
             lastPageSignature = nil
             noFreshPages = 0
+            catalogSettled = false
             await loadNext()
+            Task { await loadAllRemaining() }
         }
         .task(id: "\(state.source.rawValue)-\(state.authorized)") {
-            if state.authorized && items.isEmpty { await loadNext() }
+            if state.authorized && items.isEmpty { await loadAllRemaining() }
         }
         .onChange(of: state.source) { _ in
             items = []
@@ -783,22 +787,181 @@ struct CatalogView: View {
             seenRawIds = []
             lastPageSignature = nil
             noFreshPages = 0
+            catalogSettled = false
             errorText = nil
-            if state.authorized { Task { await loadNext() } }
+            heroIndex = 0
+            heroURLs = []
+            if state.authorized { Task { await loadAllRemaining() } }
+        }
+        .onAppear {
+            if state.authorized && hasMore && !loading {
+                Task { await loadAllRemaining() }
+            }
         }
     }
 
-    /// 底部对账：已加载 + 过滤无源 = 已见原始条目；与 total 的差额明示
-    private var reconcileText: String {
-        let filtered = max(rawSeenCount - items.count, 0)
-        guard let total = totalCount, total > 0 else {
-            return "已加载 \(items.count) 部 · 过滤无源 \(filtered) 部"
-        }
-        let missing = total - rawSeenCount
-        return missing > 0
-            ? "已加载 \(items.count) 部 · 过滤无源 \(filtered) 部 · 片池共 \(total) 部 · 还差 \(missing) 部未拉到，下拉刷新重试"
-            : "已加载 \(items.count) 部 · 过滤无源 \(filtered) 部 · 片池共 \(total) 部"
+    /// 模糊背景层透明度：与轮播图层同一公式同一状态，
+    /// 切换/拖动全程同步，海报渐隐处与底图同像素连续。
+    private func heroBGOpacity(_ i: Int) -> Double {
+        let w = max(UIScreen.main.bounds.width, 1)
+        let f = min(abs(heroDragX) / w, 1)
+        if heroDragX == 0 { return i == heroIndex ? 1 : 0 }
+        let neighbor = heroDragX < 0 ? heroIndex + 1 : heroIndex - 1
+        if i == heroIndex { return 1 - Double(f) }
+        if i == neighbor { return Double(f) }
+        return 0
     }
+
+    /// 与 HomeHero 同公式的轮播高度：模糊底与锐图层同几何对齐
+    private var heroHeightForBG: CGFloat {
+        let screen = UIScreen.main.bounds.height
+        if hSizeClass == .regular { return min(640, max(540, screen * 0.58)) }
+        return min(600, max(480, screen * 0.62))
+    }
+
+    private var heroBlurBackground: some View {
+        // home13 接缝根因修复：旧模糊底整屏 scaledToFill+放大1.25，
+        // 与锐图层（bleed 框）裁切/位置不同，且整层叠 0.66 系统底
+        // 罩而锐图没有，底边亮度与像素双错位露边。改模糊图与
+        // 锐图同框同位（宽+8、高+72、顶溢出72），系统底罩改
+        // 纵向渐变：顶部0、到轮播底边才达全值并向下保持，
+        // 锐图渐隐处与底图同像素、亮度连续过渡。
+        GeometryReader { geo in
+            let bleedH = heroHeightForBG + 72
+            let fadeEnd = min(max(heroHeightForBG / max(geo.size.height, 1), 0.3), 0.9)
+            ZStack(alignment: .top) {
+                currentBackground
+                ForEach(Array(heroURLs.enumerated()), id: \.offset) { pair in
+                    if let url = pair.element {
+                        CachedAsyncImage(url: url) { image in
+                            image.resizable().scaledToFill()
+                        } placeholder: { Color.clear }
+                        .frame(width: geo.size.width + 8, height: bleedH)
+                        .clipped()
+                        .blur(radius: 55)
+                        .opacity(heroBGOpacity(pair.offset))
+                        .offset(y: -72)
+                    }
+                }
+                LinearGradient(
+                    stops: [
+                        .init(color: Color(uiColor: .systemBackground).opacity(0),
+                              location: 0),
+                        .init(color: Color(uiColor: .systemBackground)
+                                .opacity(catalogColorScheme == .dark ? 0.52 : 0.66),
+                              location: fadeEnd),
+                        .init(color: Color(uiColor: .systemBackground)
+                                .opacity(catalogColorScheme == .dark ? 0.52 : 0.66),
+                              location: 1)
+                    ],
+                    startPoint: .top, endPoint: .bottom)
+            }
+            .frame(width: geo.size.width, height: geo.size.height)
+            .clipped()
+        }
+    }
+
+    // MARK: Emby 式首页（作者应用同款结构，数据只用目录接口现有字段+本地记录）
+
+    private static let homeCategories = ["国产剧", "欧美剧", "国漫", "日番", "华语电影", "欧美电影", "纪录片"]
+
+    /// 分类归组：与我的媒体点进、资源库筛选共用 CategoryMap
+    /// 一套映射（接口给代码如 anime_cn），口径一致不乱分。
+    private func normalizedCategory(_ item: SeriesItem) -> String? {
+        item.displayCategory
+    }
+
+    private func items(in category: String) -> [SeriesItem] {
+        items.filter { normalizedCategory($0) == category }
+    }
+
+    /// 七类之外的真实分类（日韩剧/综艺/动画电影等）：有数据才露行，
+    /// 不硬塞进七类造成错分，也不让这些条目在首页消失。
+    private static let extraCategories = ["日韩剧", "动画电影", "综艺",
+                                          "儿童动漫", "其他动漫"]
+
+    /// 继续观看：本地进度记录关联已加载目录/收藏条目；条目还没拉到
+    /// 的先不露（没海报没片名不做假卡），后续分页拉到自动补上。
+    private var continueEntries: [(item: SeriesItem, record: ProgressStore.Record,
+                                   last: ProgressStore.LastPlayed?)] {
+        let pool = items + FavoritesStore.all()
+        return ProgressStore.allLatest().compactMap { entry in
+            guard let item = pool.first(where: {
+                $0.id == entry.seriesKey
+                    || ($0.tmdbId.map(String.init) ?? $0.id) == entry.seriesKey
+            }) else { return nil }
+            return (item, entry.record, ProgressStore.lastPlayed(seriesKey: entry.seriesKey))
+        }
+    }
+
+    @ViewBuilder
+    private var homeSections: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HomeHero(items: Array(items.prefix(8)), sourceLabel: state.source.label, currentBackground: $currentBackground, index: $heroIndex, dragX: $heroDragX, reportedURLs: $heroURLs)
+            belowHeroSections
+        }
+        .padding(.bottom, 8)
+    }
+
+    /// 轮播以下区块：背景渐变从轮播底边起算，起始色与轮播
+    /// 底部渐变终点严格同色（同一 currentBackground 实色），向下才
+    /// 慢慢融回系统底色，衔接处颜色连续无界线（home6 痕迹
+    /// 根因：旧渐变从轮播顶部起算 1100pt，到轮播底边已
+    /// 半透明，叠加出一条色差带）。
+    @ViewBuilder
+    private var belowHeroSections: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            if !continueEntries.isEmpty {
+                ContinueRow(entries: continueEntries, state: state)
+                    .padding(.top, 8)
+            }
+            CategoryCards(categories: Self.homeCategories.map { cat in
+                let list = items(in: cat)
+                return (name: cat, count: list.count,
+                        items: list, complete: catalogComplete)
+            })
+            .padding(.top, 8)
+            // 最近更新：目录接口默认顺序前列（接口没给上架时间字段，
+            // 排序口径以服务端默认顺序为准，不冒充入库时间）
+            PosterRow(title: "最近更新", items: Array(items.prefix(20)),
+                      count: items.count,
+                      allItems: items, complete: catalogComplete)
+                .padding(.top, 8)
+            // 七类行全显示：还没加载到的类先露标题与数量，
+            // 随分页加载补齐，不整行消失
+            ForEach(Self.homeCategories, id: \.self) { cat in
+                let list = items(in: cat)
+                PosterRow(title: cat, items: Array(list.prefix(20)),
+                          count: list.count,
+                          allItems: list, complete: catalogComplete)
+                    .padding(.top, 8)
+            }
+            ForEach(Self.extraCategories, id: \.self) { cat in
+                let list = items(in: cat)
+                if !list.isEmpty {
+                    PosterRow(title: cat, items: Array(list.prefix(20)),
+                              count: list.count,
+                              allItems: list, complete: catalogComplete)
+                        .padding(.top, 8)
+                }
+            }
+            // Sen 式底部统计胶囊：全量总数，拉全前占位不跳数
+            HomeStatsCapsules(items: items, complete: true)
+                .padding(.top, 8)
+            // 边滑边加载哨兵：滑到首页底部续拉下一页，行与计数随之补全
+            Color.clear.frame(height: 1)
+                .onAppear {
+                    if hasMore, !loading { Task { await loadNext() } }
+                }
+        }
+        // 背景只有一份模糊底（home12）：轮播以下透明，
+        // 模糊氛围直接延续，不叠实色底造成交界。
+        .background(Color.clear)
+    }
+
+// MARK: 首页组件（Emby 式：轮播/继续观看/我的媒体/分类行）
+
+/// 顶部大图轮播：目录前列条目，海报不裁主体（模糊底+完整海报），
 
     /// 增量分页：一次只拉一页，第一页出来即可滚动，
     /// 滑近底部由 onAppear 续拉下一页，直到拉完。不再一次性全量拉取。
@@ -838,14 +1001,6 @@ struct CatalogView: View {
             }
             if page > 60 { hasMore = false }
             errorText = nil
-            // 第一页没填满屏幕时近底部项已可见但 onAppear 可能先于
-            // loading 结束触发被吞：若已加载很少且还有下一页，主动续拉一页
-            if hasMore, items.count < 12 {
-                Task {
-                    try? await Task.sleep(nanoseconds: 150_000_000)
-                    await loadNext()
-                }
-            }
         } catch {
             // 取消不是错误：静默 + 脱离视图生命周期的任务自动重试，
             // page 保留进度，从被取消的那页续拉（test03 红字教训）。
@@ -872,6 +1027,27 @@ struct CatalogView: View {
         }
     }
 
+    /// 进首页即后台把目录全量拉完：版块数字与统计胶囊按全量
+    /// 总数固定显示，不随滚动加载跳数；海报行边拉边显示。
+    private func loadAllRemaining() async {
+        guard state.authorized, !loadingAll else { return }
+        loadingAll = true
+        defer { loadingAll = false }
+        var stalls = 0
+        while hasMore {
+            let before = page
+            await loadNext()
+            if page != before { stalls = 0; continue }
+            // 没推进：可能在加载/取消重试/出错。等一等再试，
+            // 多次仍不动才兜底结束，绝不无限占位藏数字。
+            stalls += 1
+            if stalls >= 8 { break }
+            try? await Task.sleep(nanoseconds: 700_000_000)
+            if errorText != nil { errorText = nil }
+        }
+        if !items.isEmpty { catalogSettled = true }
+    }
+
     private func search() async {
         let q = keyword.trimmingCharacters(in: .whitespaces)
         guard !q.isEmpty else { return }
@@ -887,10 +1063,807 @@ struct CatalogView: View {
     }
 }
 
+/// 沉浸式大图轮播：贴边满宽、占屏高七成，片名/年份/简介压图，
+/// 底部渐变融入页面背景，指示点压在图底部。横版图走 TMDB 补图
+/// （填了 Key 才请求），没 Key 用竖版海报铺满兜底，scaledToFill
+/// 不拉伸变形，容器比例接近海报比例只轻裁两侧、不裁主体人脸。
+struct HomeHero: View {
+    let items: [SeriesItem]
+    /// 左上胶囊显示当前片源（CAS片池 / CAS片库）
+    var sourceLabel: String = "CAS片池"
+    /// 页面底色回报给首页：整页跟随轮播氛围色（Sen 式）
+    /// 唯一背景色来源：渐变终点与页面背景同一变量
+    @Binding var currentBackground: Color
+    @Binding var index: Int
+    @Binding var dragX: CGFloat
+    @Binding var reportedURLs: [URL?]
+    @Environment(\.horizontalSizeClass) private var hSizeClass
+    @Environment(\.colorScheme) private var colorScheme
+    /// 滑动中的连续页位置（0…n-1 小数）：底色按此在相邻
+    /// 两页氛围色之间逐帧插值，切换全程无缝（home7）
+    @State private var fractional: Double = 0
+    @State private var navItem: SeriesItem?
+    @State private var backdrops: [String: URL] = [:]
+    @State private var overviews: [String: String] = [:]
+    @State private var tints: [String: Color] = [:]
+    @State private var favTick = 0
+    private let timer = Timer.publish(every: 6, on: .main, in: .common).autoconnect()
+
+    private var heroHeight: CGFloat {
+        let screen = UIScreen.main.bounds.height
+        if hSizeClass == .regular { return min(640, max(540, screen * 0.58)) }
+        return min(600, max(480, screen * 0.62))
+    }
+
+    private var current: SeriesItem? {
+        items.indices.contains(index) ? items[index] : items.first
+    }
+
+    /// 当前实际显示的过渡色：遮罩终点与下方底色同源
+    private var activeTint: Color { currentBackground }
+
+    /// 海报层全幅尺寸：宽高各溢出安全区余量，底边对齐
+    /// 轮播底边、向上向左右溢出，顶与左右贴满屏幕无缝
+    /// （home10：只 ignoresSafeArea 在 ScrollView 内不够，
+    /// 内容仍被安全区内缩，必须显式溢出铺满）。
+    private var bleedWidth: CGFloat { UIScreen.main.bounds.width + 8 }
+    private var bleedHeight: CGFloat { heroHeight + 72 }
+
+    /// 当前轮播图氛围底色（Sen 式）：平均色向白/黑大幅混合成
+    /// 不透明浅/深底，整页跟随，渐变融进此色无硬边。
+    private var tintColor: Color {
+        guard let item = current, let tint = tints[item.id] else {
+            return Color(uiColor: .systemBackground)
+        }
+        return colorScheme == .dark
+            ? tint.blended(toward: .black, fraction: 0.66)
+            : tint.blended(toward: .white, fraction: 0.70)
+    }
+
+    /// 每页自己的氛围色：渐变按本页图片取色，切换滑动时
+    /// 各页渐变与自身图面衔接，不等 index 落定才换色（无痕）
+    private func tint(for item: SeriesItem) -> Color {
+        guard let tint = tints[item.id] else {
+            return Color(uiColor: .systemBackground)
+        }
+        return colorScheme == .dark
+            ? tint.blended(toward: .black, fraction: 0.66)
+            : tint.blended(toward: .white, fraction: 0.70)
+    }
+
+    private func tintUIColor(for item: SeriesItem) -> UIColor {
+        UIColor(tint(for: item))
+    }
+
+    /// 两页氛围色按进度插值（拖动逐帧用）
+    private func blendedTint(from a: SeriesItem, to b: SeriesItem,
+                             progress: CGFloat) -> Color {
+        let t = min(max(progress, 0), 1)
+        if t == 0 { return tint(for: a) }
+        if t == 1 { return tint(for: b) }
+        var r1: CGFloat = 0, g1: CGFloat = 0, b1: CGFloat = 0, a1: CGFloat = 0
+        var r2: CGFloat = 0, g2: CGFloat = 0, b2: CGFloat = 0, a2: CGFloat = 0
+        tintUIColor(for: a).getRed(&r1, green: &g1, blue: &b1, alpha: &a1)
+        tintUIColor(for: b).getRed(&r2, green: &g2, blue: &b2, alpha: &a2)
+        return Color(red: Double(r1 + (r2 - r1) * t),
+                     green: Double(g1 + (g2 - g1) * t),
+                     blue: Double(b1 + (b2 - b1) * t))
+    }
+
+    /// 背景色单一收口：所有路径（拖动/goTo/loadTints/
+    /// 深浅色/出现）只经此写 currentBackground，同逻辑。
+    private func applyBackground(_ color: Color, animated: Bool = true) {
+        if animated {
+            withAnimation(.easeInOut(duration: 0.35)) { currentBackground = color }
+        } else {
+            currentBackground = color
+        }
+    }
+
+    /// 切页唯一入口：海报透明度、遮罩终点色、下方底色
+    /// 在同一动画事务内同步过渡（home10 消横边核心）。
+    private func goTo(_ next: Int) {
+        guard items.indices.contains(next) else { return }
+        fractional = Double(next)
+        withAnimation(.easeInOut(duration: 0.35)) {
+            index = next
+            dragX = 0
+            applyBackground(tint(for: items[next]))
+        }
+    }
+
+    /// 按连续页位置在相邻两页氛围色间插值：滑动到哪、
+    /// 页面底色就过渡到哪，与两页底部渐变终点连续衔接。
+    private var interpolatedTint: Color {
+        guard !items.isEmpty else {
+            return Color(uiColor: .systemBackground)
+        }
+        let clamped = min(max(fractional, 0), Double(items.count - 1))
+        let lower = Int(clamped.rounded(.down))
+        let upper = min(lower + 1, items.count - 1)
+        let t = CGFloat(clamped - Double(lower))
+        if lower == upper || t == 0 { return tint(for: items[lower]) }
+        var r1: CGFloat = 0, g1: CGFloat = 0, b1: CGFloat = 0, a1: CGFloat = 0
+        var r2: CGFloat = 0, g2: CGFloat = 0, b2: CGFloat = 0, a2: CGFloat = 0
+        tintUIColor(for: items[lower]).getRed(&r1, green: &g1, blue: &b1, alpha: &a1)
+        tintUIColor(for: items[upper]).getRed(&r2, green: &g2, blue: &b2, alpha: &a2)
+        return Color(red: Double(r1 + (r2 - r1) * t),
+                     green: Double(g1 + (g2 - g1) * t),
+                     blue: Double(b1 + (b2 - b1) * t))
+    }
+
+    /// 页内容版本：横版图/简介/氛围色/深浅色变化时刷新分页页
+    private var heroContentVersion: String {
+        "\(items.map(\.id).joined(separator: ","))|\(backdrops.count)"
+            + "|\(overviews.count)|\(tints.count)|\(colorScheme)"
+    }
+
+    /// 圆点当前页：与 index 同步，不单独取整造成错位
+    private var dotIndex: Int {
+        min(max(index, 0), max(items.count - 1, 0))
+    }
+
+    /// 文字压在浅/深氛围底上：浅底深字、深底白字（Sen 浅底深字）
+    private var heroText: Color { colorScheme == .dark ? .white : .black }
+    private var heroSubText: Color {
+        colorScheme == .dark ? .white.opacity(0.85) : .black.opacity(0.62)
+    }
+
+    private func layerOpacity(_ i: Int) -> Double {
+        let w = max(UIScreen.main.bounds.width, 1)
+        let f = min(abs(dragX) / w, 1)
+        if dragX == 0 { return i == index ? 1 : 0 }
+        let neighbor = dragX < 0 ? index + 1 : index - 1
+        if i == index { return 1 - Double(f) }
+        if i == neighbor { return Double(f) }
+        return 0
+    }
+
+    var body: some View {
+        ZStack(alignment: .bottom) {
+            // 自有分页器（UIKit paging）：逐帧回报连续页位置，
+            // 底色随滑动插值过渡，切换无缝；点按进详情。
+            // 层叠背景交叉淡入淡出（用户认可方案）：海报绝对
+            // 重叠只动 opacity，固定渐变遮罩在 heroPage 内随
+            // 层淡入但位置不动；双缓冲预加载相邻层常驻。
+            ZStack {
+                ForEach(Array(items.enumerated()), id: \.element.id) { pair in
+                    // 双层同一固定尺寸容器叠加（home10）：
+                    // 无缩放无位移无 padding 差异，只动 opacity
+                    // 交叉淡入，层间几何完全一致不露边
+                    heroPage(pair.element, isCurrent: pair.offset == index)
+                        .opacity(layerOpacity(pair.offset))
+                        .zIndex(pair.offset == index ? 2 : 1)
+                        .allowsHitTesting(pair.offset == index)
+                }
+            }
+            .frame(width: bleedWidth, height: bleedHeight)
+            .ignoresSafeArea(.all)
+            // home12 Sen 式遮罩渐隐：不再叠实色渐变罩，
+            // 海报图层本身用 alpha 遮罩向下渐隐，露出整页
+            // 模糊底（同一张图），交界像素同源无边可露。
+            Color.clear
+            .contentShape(Rectangle())
+            .onTapGesture {
+                if let item = current { navItem = item }
+            }
+            .gesture(
+                DragGesture(minimumDistance: 24)
+                    .onChanged { value in
+                        dragX = value.translation.width
+                        // 拖动逐帧同步过渡色：遮罩终点与下方
+                        // 底色同一颜色值跟手插值，无横边
+                        let w = max(UIScreen.main.bounds.width, 1)
+                        let neighbor = value.translation.width < 0
+                            ? index + 1 : index - 1
+                        if items.indices.contains(index),
+                           items.indices.contains(neighbor) {
+                            let f = min(abs(value.translation.width) / w, 1)
+                            let c = blendedTint(from: items[index],
+                                                to: items[neighbor],
+                                                progress: f)
+                            applyBackground(c, animated: false)
+                        }
+                    }
+                    .onEnded { value in
+                        let w = max(UIScreen.main.bounds.width, 1)
+                        var next = index
+                        if value.translation.width < -w * 0.18 {
+                            next = min(index + 1, items.count - 1)
+                        } else if value.translation.width > w * 0.18 {
+                            next = max(index - 1, 0)
+                        }
+                        goTo(next)
+                    }
+            )
+            if let item = current {
+            VStack(spacing: 7) {
+                Text(item.title)
+                    .font(.system(size: 32, weight: .bold))
+                    .foregroundStyle(heroText)
+                    .lineLimit(1).minimumScaleFactor(0.65)
+                heroSubtitleText(item)
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundStyle(heroSubText)
+                    .lineLimit(1)
+                if let overview = overviews[item.id], !overview.isEmpty {
+                    Text(overview)
+                        .font(.system(size: 14))
+                        .lineSpacing(3)
+                        .foregroundStyle(heroSubText)
+                        .lineLimit(2).truncationMode(.tail)
+                }
+            }
+            .multilineTextAlignment(.center)
+            .frame(maxWidth: .infinity)
+            .padding(.horizontal, 24)
+            .padding(.bottom, 76)
+            // 文字层不交叉淡入（home9 鬼影根因）：只显示当前页
+            // 文字硬切，背景图层照常交叉淡入，两页剧名简介
+            // 永不重叠；transaction 关动画防被外层淡入带上。
+            .allowsHitTesting(false)
+            .transaction { $0.animation = nil }
+            }
+            NavigationLink(
+                destination: Group {
+                    if let navItem { SeriesDetailView(item: navItem) }
+                },
+                isActive: Binding(get: { navItem != nil },
+                                  set: { if !$0 { navItem = nil } })
+            ) { EmptyView() }
+            .hidden()
+
+            // 左上服务器名胶囊 + 右上收藏爱心（Sen 首页同位）
+            VStack {
+                HStack(alignment: .top) {
+                    HStack(spacing: 5) {
+                        Image(systemName: "server.rack")
+                            .font(.system(size: 11, weight: .semibold))
+                        Text(sourceLabel)
+                            .font(.system(size: 13, weight: .semibold))
+                    }
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 11).padding(.vertical, 6)
+                    .background(.black.opacity(0.38), in: Capsule())
+                    .overlay(Capsule().strokeBorder(.white.opacity(0.25)))
+                    Spacer()
+                    if let item = current {
+                        Button {
+                            _ = FavoritesStore.toggle(item)
+                            favTick += 1
+                        } label: {
+                            Image(systemName: FavoritesStore.contains(item)
+                                  ? "heart.fill" : "heart")
+                                .font(.system(size: 17, weight: .semibold))
+                                .foregroundStyle(FavoritesStore.contains(item)
+                                                 ? .red : .white)
+                                .frame(width: 38, height: 38)
+                                .background(.black.opacity(0.38), in: Circle())
+                                .overlay(Circle().strokeBorder(.white.opacity(0.25)))
+                        }
+                        .buttonStyle(.plain)
+                        .id(favTick)
+                    }
+                }
+                .padding(.horizontal, 16)
+                Spacer()
+            }
+            // 顶部溢出 72 后胶囊仍落在原屏幕位置
+            .padding(.top, 126)
+
+            // 圆点照 Sen：白色，当前页实心白且更大，其余半透明白
+            // （脱壳包实证其用 UIPageControl 并设两种 tint 色；
+            // 具体数值内联常量挖不到，按截图比例对齐）
+            if items.count > 1 {
+                HStack(spacing: 8) {
+                    ForEach(items.indices, id: \.self) { i in
+                        Circle()
+                            .fill(Color.white
+                                .opacity(i == dotIndex ? 1 : 0.45))
+                            .frame(width: i == dotIndex ? 8 : 6,
+                                   height: i == dotIndex ? 8 : 6)
+                            .shadow(color: .black.opacity(0.18),
+                                    radius: 1, y: 0.5)
+                            .animation(.easeInOut(duration: 0.2),
+                                       value: dotIndex)
+                    }
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.bottom, 18)
+            }
+        }
+        // 底边对齐：海报/遮罩向上溢出铺满顶部，文字圆点
+        // 位置以轮播底边为准不变
+        .frame(height: heroHeight, alignment: .bottom)
+        .frame(maxWidth: .infinity)
+        .ignoresSafeArea(edges: [.top, .leading, .trailing])
+        .onReceive(timer) { _ in
+            guard items.count > 1, dragX == 0 else { return }
+            goTo((index + 1) % items.count)
+        }
+        .onChange(of: items.count) { count in
+            if index >= count { goTo(0) }
+        }
+        .onChange(of: colorScheme) { _ in
+            if let item = current {
+                applyBackground(tint(for: item))
+            }
+        }
+        .onAppear {
+            if let item = current, tints[item.id] != nil {
+                applyBackground(tint(for: item), animated: false)
+            }
+        }
+        .task(id: items.map(\.id).joined(separator: ",")) {
+            reportedURLs = items.map { backdrops[$0.id] ?? $0.posterURL }
+            await loadBackdrops()
+            reportedURLs = items.map { backdrops[$0.id] ?? $0.posterURL }
+            await loadTints()
+        }
+    }
+
+    @ViewBuilder
+    private func heroPage(_ item: SeriesItem, isCurrent: Bool) -> some View {
+        ZStack(alignment: .bottom) {
+            // 横版背景图全幅铺满；只有竖版海报时模糊铺底+完整居中，
+            // 不简单裁切填充、不裁主体人脸
+            // 全幅铺满屏幕宽度无边带（home9）：Color.clear 定框
+            // + overlay scaledToFill，海报/横版图都铺满裁切，
+            // 不再 scaledToFit 居中露两侧氛围色边带。
+            Color.clear
+                .frame(width: bleedWidth, height: bleedHeight)
+                .overlay {
+                    CachedAsyncImage(url: backdrops[item.id] ?? item.posterURL) { image in
+                        image.resizable().scaledToFill()
+                    } placeholder: {
+                        Color.secondary.opacity(0.2)
+                    }
+                }
+                .clipped()
+        }
+        .frame(width: bleedWidth, height: bleedHeight)
+        .clipped()
+        .mask(
+            LinearGradient(
+                stops: [
+                    .init(color: .white, location: 0),
+                    .init(color: .white, location: 0.38),
+                    .init(color: .white.opacity(0.68), location: 0.58),
+                    .init(color: .white.opacity(0.34), location: 0.78),
+                    .init(color: .white.opacity(0.10), location: 0.92),
+                    .init(color: .clear, location: 1.0),
+                ],
+                startPoint: .top, endPoint: .bottom)
+            .frame(width: bleedWidth, height: bleedHeight)
+        )
+        .ignoresSafeArea(.all)
+    }
+
+    /// 填了 TMDB Key 才逐部补横版大图与简介；没 Key 不请求，海报兜底。
+    private func loadBackdrops() async {
+        guard TMDB.apiKey != nil else { return }
+        for item in items where backdrops[item.id] == nil {
+            guard let tmdbId = item.tmdbId else { continue }
+            if let extra = await TMDB.enrich(tmdbId: tmdbId, seasons: [],
+                                             mediaType: item.mediaType, includeCast: false) {
+                if let url = extra.backdropURL { backdrops[item.id] = url }
+                if let text = extra.overview { overviews[item.id] = text }
+            }
+        }
+    }
+
+    /// 取每张轮播图平均色做底色跟随；走图片缓存不重复下载。
+    private func loadTints() async {
+        for item in items where tints[item.id] == nil {
+            guard let url = backdrops[item.id] ?? item.posterURL,
+                  let img = await ImageDiskCache.image(for: url),
+                  let avg = img.averageColor else { continue }
+            tints[item.id] = Color(uiColor: avg)
+            // 异步取色防覆盖：只有当前海报的取色结果才
+            // 更新背景，旧海报晚到结果不得盖掉新背景
+            if item.id == current?.id, dragX == 0 {
+                applyBackground(tint(for: item))
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func heroSubtitleText(_ item: SeriesItem) -> Text {
+        var parts: [String] = []
+        if let year = item.year { parts.append(year) }
+        if let cat = item.displayCategory { parts.append(cat) }
+        let tail = parts.joined(separator: " · ")
+        if let score = item.score, score > 0 {
+            return Text("★ ").foregroundColor(.orange)
+                + Text(String(format: "%.1f", score))
+                + Text(tail.isEmpty ? "" : " · \(tail)")
+        }
+        return Text(tail)
+    }
+}
+
+extension UIImage {
+    /// 1x1 缩放取平均色（自有实现，只借鉴 Sen 底色跟随的版式思路）。
+    var averageColor: UIColor? {
+        guard let cg = cgImage else { return nil }
+        var pixel = [UInt8](repeating: 0, count: 4)
+        guard let ctx = CGContext(data: &pixel, width: 1, height: 1,
+                                  bitsPerComponent: 8, bytesPerRow: 4,
+                                  space: CGColorSpaceCreateDeviceRGB(),
+                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+        else { return nil }
+        ctx.draw(cg, in: CGRect(x: 0, y: 0, width: 1, height: 1))
+        return UIColor(red: CGFloat(pixel[0]) / 255,
+                       green: CGFloat(pixel[1]) / 255,
+                       blue: CGFloat(pixel[2]) / 255, alpha: 1)
+    }
+}
+
+extension Color {
+    /// 向目标色混合（UIColor 分量），氛围底色生成用。
+    func blended(toward target: Color, fraction: Double) -> Color {
+        var r1: CGFloat = 0, g1: CGFloat = 0, b1: CGFloat = 0, a1: CGFloat = 0
+        var r2: CGFloat = 0, g2: CGFloat = 0, b2: CGFloat = 0, a2: CGFloat = 0
+        UIColor(self).getRed(&r1, green: &g1, blue: &b1, alpha: &a1)
+        UIColor(target).getRed(&r2, green: &g2, blue: &b2, alpha: &a2)
+        return Color(red: Double(r1 + (r2 - r1) * fraction),
+                     green: Double(g1 + (g2 - g1) * fraction),
+                     blue: Double(b1 + (b2 - b1) * fraction))
+    }
+}
+
+/// 继续观看横卡：本地进度，剩余时间+季集+进度条，点进详情续播。
+struct ContinueRow: View {
+    let entries: [(item: SeriesItem, record: ProgressStore.Record,
+                   last: ProgressStore.LastPlayed?)]
+    @ObservedObject var state: AppState
+    @Environment(\.horizontalSizeClass) private var hSizeClass
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            NavigationLink(destination: RecordsView(state: state)) {
+                HStack {
+                    Text("继续观看")
+                        .font(.system(size: 18, weight: .semibold))
+                    Spacer()
+                    Text("\(entries.count)")
+                        .font(.system(size: 15))
+                        .foregroundStyle(.secondary)
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                }
+                .foregroundStyle(.primary)
+                .padding(.horizontal, 16)
+            }
+            .buttonStyle(.plain)
+            ScrollView(.horizontal, showsIndicators: false) {
+                LazyHStack(alignment: .top, spacing: 14) {
+                    ForEach(entries, id: \.item.id) { entry in
+                        NavigationLink(destination: SeriesDetailView(item: entry.item)) {
+                            VStack(alignment: .leading, spacing: 6) {
+                                ZStack(alignment: .bottom) {
+                                    AdaptiveRemoteImage(url: entry.item.posterURL,
+                                                        aspect: 16.0/9.0)
+                                    // 进度条贴卡底（Sen 继续观看同位）
+                                    GeometryReader { geo in
+                                        ZStack(alignment: .leading) {
+                                            Rectangle().fill(.black.opacity(0.45))
+                                            Rectangle().fill(Color.orange)
+                                                .frame(width: geo.size.width
+                                                       * progress(entry.record))
+                                        }
+                                    }
+                                    .frame(height: 3)
+                                }
+                                .clipShape(RoundedRectangle(cornerRadius: 12))
+                                Text(entry.item.title)
+                                    .font(.system(size: 14, weight: .medium))
+                                    .foregroundStyle(.primary).lineLimit(1)
+                                Text(continueSubtitle(entry))
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(.secondary).lineLimit(1)
+                            }
+                            .frame(width: hSizeClass == .regular ? 300 : 238)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 16)
+            }
+        }
+    }
+
+    private func progress(_ record: ProgressStore.Record) -> Double {
+        guard record.total > 0 else { return 0 }
+        return min(max(record.current / record.total, 0), 1)
+    }
+
+    private func continueSubtitle(_ entry: (item: SeriesItem, record: ProgressStore.Record,
+                                            last: ProgressStore.LastPlayed?)) -> String {
+        var parts: [String] = []
+        if let season = entry.last?.season, let episode = entry.last?.episode {
+            parts.append(String(format: "S%02d · E%02d", season, episode))
+        }
+        let remain = max(entry.record.total - entry.record.current, 0)
+        parts.append("剩 \(formatDuration(remain))")
+        return parts.joined(separator: " · ")
+    }
+
+    private func formatDuration(_ seconds: TimeInterval) -> String {
+        let total = Int(seconds)
+        return total >= 3600
+            ? String(format: "%d:%02d:%02d", total / 3600, (total % 3600) / 60, total % 60)
+            : String(format: "%d:%02d", total / 60, total % 60)
+    }
+}
+
+/// 我的媒体分类卡：七类固定封面（用户提供的图，图上自带分类字，
+/// 卡上不再叠标题），数量叠右下角，点进对应分类网格。
+struct CategoryCards: View {
+    let categories: [(name: String, count: Int,
+                      items: [SeriesItem], complete: Bool)]
+    @Environment(\.horizontalSizeClass) private var hSizeClass
+
+    private func coverName(_ name: String) -> String {
+        switch name {
+        case "国产剧": return "cover-guoju"
+        case "欧美剧": return "cover-oumeiju"
+        case "国漫": return "cover-dongman"
+        case "日番": return "cover-riban"
+        case "华语电影": return "cover-guochandianying"
+        case "欧美电影": return "cover-oumeidianying"
+        case "纪录片": return "cover-jilupian"
+        default: return "cover-guoju"
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("我的媒体")
+                .font(.system(size: 18, weight: .semibold))
+                .padding(.horizontal, 16)
+            ScrollView(.horizontal, showsIndicators: false) {
+                LazyHStack(spacing: 12) {
+                    ForEach(categories, id: \.name) { cat in
+                        NavigationLink(destination: CategoryGridView(title: cat.name,
+                                                                     items: cat.items,
+                                                                     complete: cat.complete)) {
+                            Image(coverName(cat.name))
+                                .resizable().scaledToFill()
+                                .frame(width: hSizeClass == .regular ? 240 : 176,
+                                       height: hSizeClass == .regular ? 135 : 99)
+                                .clipped()
+                            .clipShape(RoundedRectangle(cornerRadius: 14))
+                            .overlay(RoundedRectangle(cornerRadius: 14)
+                                .strokeBorder(.white.opacity(0.08)))
+                            .shadow(color: .black.opacity(0.16), radius: 5, y: 2)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 16)
+            }
+            // 钉死高度：横向 ScrollView 在纵向滚动父级里高度未约束
+            // 会撑高，标题到卡片、卡片到下一区块出现大空白（截图实证）
+            .frame(height: hSizeClass == .regular ? 135 : 99)
+        }
+    }
+}
+
+/// 分类海报行：标题+数量（拉全才露）+横向海报卡，点标题进全量网格。
+struct PosterRow: View {
+    let title: String
+    let items: [SeriesItem]
+    let count: Int?
+    let allItems: [SeriesItem]
+    let complete: Bool
+    @Environment(\.horizontalSizeClass) private var hSizeClass
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            NavigationLink(destination: CategoryGridView(title: title, items: allItems,
+                                                         complete: complete)) {
+                HStack {
+                    Text(title).font(.system(size: 18, weight: .semibold))
+                    Spacer()
+                    if let count {
+                        Text("\(count)")
+                            .font(.system(size: 15))
+                            .foregroundStyle(.secondary)
+                    }
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                }
+                .foregroundStyle(.primary)
+                .padding(.horizontal, 16)
+            }
+            .buttonStyle(.plain)
+            if items.isEmpty {
+                Text(complete ? "暂无" : "加载中…")
+                    .font(.system(size: 13))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 16)
+            }
+            ScrollView(.horizontal, showsIndicators: false) {
+                LazyHStack(alignment: .top, spacing: 14) {
+                    ForEach(items) { item in
+                        NavigationLink(destination: SeriesDetailView(item: item)) {
+                            PosterCard(item: item)
+                                .frame(width: hSizeClass == .regular ? 150 : 122)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 16)
+            }
+        }
+    }
+}
+
+/// 首页底部统计胶囊（Sen 同款观感）：电影/节目/集数，
+/// 数字渐变色，全部由已加载目录真实计数，拉全后准确。
+struct HomeStatsCapsules: View {
+    let items: [SeriesItem]
+    /// 全量拉完才露真数；未拉完占位，避免数字随加载跳动
+    var complete: Bool = true
+
+    private var movieCount: Int { items.filter { $0.mediaType == "movie" }.count }
+    private var showCount: Int { items.count - movieCount }
+    private var episodeTotal: Int {
+        items.reduce(0) { $0 + ($1.mediaType == "movie" ? 1 : max($1.episodeCount ?? 0, 0)) }
+    }
+
+    var body: some View {
+        HStack(spacing: 8) {
+            capsule("电影", movieCount, [.orange, .pink])
+            capsule("节目", showCount, [.purple, .blue])
+            capsule("集数", episodeTotal, [.teal, .green])
+        }
+        .frame(maxWidth: .infinity, alignment: .center)
+        .padding(.horizontal, 16)
+    }
+
+    private func capsule(_ label: String, _ value: Int,
+                         _ colors: [Color]) -> some View {
+        HStack(spacing: 4) {
+            Text(label)
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(.secondary)
+            Text(complete ? value.formatted() : "···")
+                .font(.system(size: 13, weight: .bold))
+                .foregroundStyle(LinearGradient(colors: colors,
+                                                startPoint: .leading,
+                                                endPoint: .trailing))
+        }
+        .padding(.horizontal, 10).padding(.vertical, 6)
+        .background(Color.primary.opacity(0.06), in: Capsule())
+        .overlay(Capsule().strokeBorder(Color.primary.opacity(0.08)))
+    }
+}
+
+/// 分类全量网格：首页已加载条目按分类过滤；还没拉全时明示，
+/// 回首页继续下滑加载后重新进入即补全。
+struct CategoryGridView: View {
+    let title: String
+    let items: [SeriesItem]
+    let complete: Bool
+    @Environment(\.horizontalSizeClass) private var hSizeClass
+    private var columns: [GridItem] {
+        [GridItem(.adaptive(minimum: hSizeClass == .regular ? 136 : 104), spacing: 12)]
+    }
+
+    var body: some View {
+        ScrollView(showsIndicators: false) {
+            LazyVGrid(columns: columns, spacing: 16) {
+                ForEach(items) { item in
+                    NavigationLink(destination: SeriesDetailView(item: item)) {
+                        PosterCard(item: item)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding()
+            .padLimitedWidth(1024)
+        }
+        .background(Color(uiColor: .systemBackground))
+        .navigationTitle(title)
+        .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+
 // MARK: 剧集详情与播放
+
+
+/// 海报背景组件（详情页共用）：ZStack 模糊底层 + 清晰图，
+/// 多段 LinearGradient 纵向渐隐，stops 0/0.28 透明、
+/// 0.48 背景色 25%、0.72 背景色 75%、1.0 背景实色；
+/// mask 与 scrim 互补同步，终点与页面/标题区同一 background。
+struct PosterBackgroundView: View {
+    let posterURL: URL?
+    let backdropImage: UIImage?
+    let width: CGFloat
+    let contentWidth: CGFloat
+    let imageHeight: CGFloat
+    let background: Color
+
+    /// 清晰图渐隐（home15）：显示范围延伸到剧名位置，图到剧名处
+    /// 才融进背景。清晰层从约三成高开始极缓渐隐，到剧名下方
+    /// （约七成二）才归零，渐隐带拉长到两百余点，无横向痕迹。
+    private var clearFadeMask: LinearGradient {
+        LinearGradient(
+            stops: [
+                .init(color: .white, location: 0),
+                .init(color: .white, location: 0.30),
+                .init(color: .white.opacity(0.88), location: 0.42),
+                .init(color: .white.opacity(0.62), location: 0.54),
+                .init(color: .white.opacity(0.34), location: 0.64),
+                .init(color: .white.opacity(0.12), location: 0.70),
+                .init(color: .clear, location: 0.74)
+            ],
+            startPoint: .top, endPoint: .bottom
+        )
+    }
+
+    /// 同图模糊层渐隐：与清晰图同框同位同裁切，清晰层淡出时
+    /// 露出的是同一像素的模糊版（像素同源，无错位痕迹）；
+    /// 模糊层再向下长距离渐隐到页面底，剧名/评分/按钮都压在
+    /// 这段氛围色上，最后在容器底边恰好归零。
+    private var blurFadeMask: LinearGradient {
+        LinearGradient(
+            stops: [
+                .init(color: .white, location: 0),
+                .init(color: .white, location: 0.52),
+                .init(color: .white.opacity(0.78), location: 0.68),
+                .init(color: .white.opacity(0.45), location: 0.82),
+                .init(color: .white.opacity(0.16), location: 0.93),
+                .init(color: .clear, location: 1.0)
+            ],
+            startPoint: .top, endPoint: .bottom
+        )
+    }
+
+    var body: some View {
+        // 容器比标题占位高出一截：清晰图 scaledToFill 铺满整个
+        // 容器（显示范围明显加大、延伸到剧名处），不再按宽
+        // scaledToFit 只占上半截、下方留一整块淡色空白。
+        let height = imageHeight + 95
+        ZStack(alignment: .top) {
+            if let backdropImage {
+                // 模糊底：与清晰图同一张图、同一框、同一裁切位置
+                Image(uiImage: backdropImage)
+                    .resizable().scaledToFill()
+                    .frame(width: contentWidth, height: height)
+                    .clipped()
+                    .blur(radius: 30)
+                    .mask(blurFadeMask.frame(width: contentWidth, height: height))
+                // 清晰图：同框同位，长渐隐到剧名处融进模糊底
+                Image(uiImage: backdropImage)
+                    .resizable().scaledToFill()
+                    .frame(width: contentWidth, height: height)
+                    .clipped()
+                    .mask(clearFadeMask.frame(width: contentWidth, height: height))
+                    .transition(.opacity)
+            } else {
+                CachedAsyncImage(url: posterURL) { image in
+                    image.resizable().scaledToFill()
+                } placeholder: { Color.clear }
+                .frame(width: contentWidth, height: height)
+                .clipped()
+                .mask(clearFadeMask.frame(width: contentWidth, height: height))
+            }
+        }
+        .frame(width: width, height: height, alignment: .top)
+        .animation(.easeInOut(duration: 0.35), value: imageHeight)
+    }
+}
 
 struct SeriesDetailView: View {
     let item: SeriesItem
+    /// 设置「演职人员」开关：关则详情不显示、TMDB 不请求 credits。
+    @AppStorage("show_cast") private var showCast = true
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.horizontalSizeClass) private var hSizeClass
@@ -918,9 +1891,9 @@ struct SeriesDetailView: View {
     @State private var reconnectBaseTime: TimeInterval = 0
     @State private var reconnecting = false
     @State private var watchdogTask: Task<Void, Never>?
-    /// 1.08(2)：CAS片库周期心跳任务（30 秒），停播/暂停立即上报清状态。
+    /// CAS片库周期心跳任务（30 秒），停播/暂停立即上报清状态。
     @State private var heartbeatTask: Task<Void, Never>?
-    /// 1.08(2)：拖进度目标与停滞监测。旧直链的新 Range
+    /// 1.08：拖进度目标与停滞监测。旧直链的新 Range
     /// 请求可能被天翼拒绝，一拖就停；4 秒没落到目标就重新还原取链
     /// 并从拖动目标续播，不等 25 秒看门狗、也不回到拖动前位置。
     @State private var pendingSeekTarget: TimeInterval?
@@ -1029,7 +2002,7 @@ struct SeriesDetailView: View {
             detailScroll(width: geo.size.width, height: geo.size.height)
                 .navigationBarHidden(true)
         }
-        // 1.08(2)：暂停/恢复立即上报，后台状态跟随真实播放状态
+        // 暂停/恢复立即上报片库心跳，后台状态跟随真实播放状态
         .onChange(of: playerControl.isPlaying) { playing in
             guard item.isLibrary, showPlayer, let playingId else { return }
             let pos = playerControl.current
@@ -1043,15 +2016,11 @@ struct SeriesDetailView: View {
         // 点集弹出全屏播放器并强制横屏，退出回详情竖屏；详情不再内嵌播放器
         .fullScreenCover(isPresented: $showPlayer, onDismiss: {
             Orientation.portrait()
-            // 1.08(3)：当前集播放期间保留，退出播放后直删，不留回收站。
+            // 双源版删除逻辑：当前集播放期间保留，退出播放后直删，
+            // 不留回收站（与作者版按设置保留不同，勿混）。
             if let file = playingFile {
                 Task { await Cloud189.shared.deleteAfterPlayback(file) }
             }
-            sleepTask?.cancel(); sleepTask = nil
-            watchdogTask?.cancel(); watchdogTask = nil
-            seekRecoveryTask?.cancel(); seekRecoveryTask = nil
-            pendingSeekTarget = nil
-            // 1.08(2)：非 closePlayer 路径关闭也报 stopped（重复上报无害）
             heartbeatTask?.cancel(); heartbeatTask = nil
             if item.isLibrary, let playingId {
                 Task {
@@ -1059,6 +2028,10 @@ struct SeriesDetailView: View {
                         itemId: playingId, state: "stopped")
                 }
             }
+            sleepTask?.cancel(); sleepTask = nil
+            watchdogTask?.cancel(); watchdogTask = nil
+            seekRecoveryTask?.cancel(); seekRecoveryTask = nil
+            pendingSeekTarget = nil
             reconnectAttempts = 0
             reconnecting = false
             PlaybackDiagnostics.log("播放器关闭")
@@ -1426,7 +2399,7 @@ struct SeriesDetailView: View {
 
             if playerSourceChoices.isEmpty {
                 ScrollViewReader { proxy in
-                    ScrollView {
+                    ScrollView(showsIndicators: false) {
                         LazyVStack(spacing: 4) {
                             ForEach(Array(episodeGroups.enumerated()), id: \.offset) { _, group in
                                 playerEpisodeRow(group)
@@ -1445,7 +2418,7 @@ struct SeriesDetailView: View {
                     }
                 }
             } else {
-                ScrollView {
+                ScrollView(showsIndicators: false) {
                     LazyVStack(spacing: 4) {
                         ForEach(playerSourceChoices) { ep in
                             Button {
@@ -1572,7 +2545,7 @@ struct SeriesDetailView: View {
         // iPad 宽屏内容限宽 760 居中（大图高度按限宽算，不再占大半屏）；
         // 手机宽度小于 760，contentWidth == width，版式数值原样不动。
         let contentWidth = min(width, 760)
-        return ScrollView {
+        return ScrollView(showsIndicators: false) {
             ZStack(alignment: .top) {
                 immersiveBackdrop(width: width, contentWidth: contentWidth)
                 VStack(alignment: .center, spacing: 10) {
@@ -1616,6 +2589,7 @@ struct SeriesDetailView: View {
                             .padding(.horizontal, 16)
                     }
                     episodeSections
+                    castSection
                 }
                 }
                 .frame(width: contentWidth)
@@ -1623,8 +2597,54 @@ struct SeriesDetailView: View {
             }
             .frame(width: width)
         }
-        .background(pageGradient(windowWidth: width, windowHeight: height).ignoresSafeArea())
+        .background(detailBlurBackground(width: width, height: height).ignoresSafeArea(.all))
         .ignoresSafeArea(edges: .top)
+    }
+
+    /// 整页模糊底（home13 与首页同结构）：同一张图同宽同位
+    /// 模糊铺底，头图遮罩渐隐露出此底，像素同源融合；
+    /// 系统底罩纵向渐变顶部0、到头图渐隐终点达全值。
+    private func detailBlurBackground(width: CGFloat, height: CGFloat) -> some View {
+        // 背景加高铺满：geo 高度只到安全区，固定帧居中时底部露白块；
+        // 加高 300 居中溢出，顶底都盖满，下滑到底氛围底不断。
+        let height = height + 300
+        let contentWidth = min(width, 760)
+        let fadeEnd = min(max((backdropImageHeight(width: contentWidth) + 95)
+                              / max(height, 1), 0.45), 0.9)
+        return ZStack(alignment: .top) {
+            detailBackground
+            Group {
+                if let img = backdropImage ?? posterImage {
+                    // 模糊底铺满整页（scaledToFill 同图），头图渐隐后
+                    // 露出的是同图模糊色而非平色块，人物下半融进背景
+                    Image(uiImage: img).resizable().scaledToFill()
+                        .frame(width: width, height: height)
+                        .clipped()
+                } else {
+                    CachedAsyncImage(url: meta.posterURL ?? item.posterURL) { image in
+                        image.resizable().scaledToFill()
+                    } placeholder: { Color.clear }
+                    .frame(width: width, height: height)
+                    .clipped()
+                }
+            }
+            .frame(width: width, height: height, alignment: .top)
+            .blur(radius: 42)
+            LinearGradient(
+                stops: [
+                    .init(color: Color(uiColor: .systemBackground).opacity(0),
+                          location: 0),
+                    .init(color: Color(uiColor: .systemBackground)
+                            .opacity(colorScheme == .dark ? 0.44 : 0.42),
+                          location: fadeEnd),
+                    .init(color: Color(uiColor: .systemBackground)
+                            .opacity(colorScheme == .dark ? 0.44 : 0.42),
+                          location: 1)
+                ],
+                startPoint: .top, endPoint: .bottom)
+        }
+        .frame(width: width, height: height)
+        .clipped()
     }
 
     /// 整页底色：海报主色淡化渐变（浅色粉/暖淡色、深色深色版），
@@ -1645,32 +2665,35 @@ struct SeriesDetailView: View {
                      blue: Double(b1 + (b2 - b1) * f))
     }
 
-    private var pageTopColor: Color {
+    /// 详情页统一背景色（唯一状态源）：海报渐变终点、页面背景、
+    /// 标题区底色全部引用它，严格同色无分界。保留更多海报色调
+    /// （Sen 式浅灰绿/带色调底），不再洗成灰白。
+    private var detailBackground: Color {
         colorScheme == .dark
-            ? blended(tintColor, toward: .black, 0.62)
-            : blended(tintColor, toward: .white, 0.66)
+            ? blended(tintColor, toward: .black, 0.58)
+            : blended(tintColor, toward: .white, 0.54)
     }
 
     private func pageGradient(windowWidth: CGFloat, windowHeight: CGFloat) -> LinearGradient {
         let bottom = colorScheme == .dark
-            ? blended(tintColor, toward: .black, 0.80)
-            : blended(tintColor, toward: .white, 0.84)
-        // 大图下沿以下一小段内页面底色与 scrim 收尾色严格同色（pageTopColor
+            ? blended(tintColor, toward: .black, 0.76)
+            : blended(tintColor, toward: .white, 0.74)
+        // 大图下沿以下一小段内页面底色与 scrim 收尾色严格同色（detailBackground
         // 平段盖过大图容器底边），否则页面渐变在该高度已变浅、与 scrim
         // 底端色不一致，容器下沿露一条可见分界。平段之后再渐变到 bottom。
         // 按窗口尺寸算（iPad 分屏/台前调度窗口≠屏幕，用 UIScreen 会算错平段）
         let backdropBottom = backdropImageHeight(width: min(windowWidth, 760)) + 36
-        let flat = min(0.85, max(0.55, (backdropBottom + 60) / max(windowHeight, 1)))
+        let flat = min(0.88, max(0.55, (backdropBottom + 150) / max(windowHeight, 1)))
         // 平段之后用 smoothstep 采样过渡到底色，平段末端斜率为 0，
         // 不在过渡起点留折线
         var stops: [Gradient.Stop] = [
-            .init(color: pageTopColor, location: 0),
-            .init(color: pageTopColor, location: flat),
+            .init(color: detailBackground, location: 0),
+            .init(color: detailBackground, location: flat),
         ]
         for i in 1...16 {
             let f = Double(i) / 16
             let s = f * f * (3 - 2 * f)
-            stops.append(.init(color: blended(pageTopColor, toward: bottom, s),
+            stops.append(.init(color: blended(detailBackground, toward: bottom, s),
                                location: flat + (1 - flat) * CGFloat(f)))
         }
         return LinearGradient(stops: stops, startPoint: .top, endPoint: .bottom)
@@ -1682,9 +2705,10 @@ struct SeriesDetailView: View {
             : blended(tintColor, toward: .black, 0.42).opacity(0.78)
     }
 
-    /// 从海报提取主色：缩到 24x24 后取饱和度加权平均，避免灰蒙蒙。
+    /// 从海报提取主色：缩到 24x24 饱和度加权平均，
+    /// 预加载拿到图即提取，与背景同动画更新。
     private func extractTint(from image: UIImage) {
-        guard tintRGB == nil, let cg = image.cgImage else { return }
+        guard let cg = image.cgImage else { return }
         let side = 24
         var pixels = [UInt8](repeating: 0, count: side * side * 4)
         guard let ctx = CGContext(data: &pixels, width: side, height: side,
@@ -1698,7 +2722,8 @@ struct SeriesDetailView: View {
             let pr = Double(pixels[i]) / 255, pg = Double(pixels[i + 1]) / 255
             let pb = Double(pixels[i + 2]) / 255
             let mx = max(pr, pg, pb), mn = min(pr, pg, pb)
-            let weight = 0.25 + (mx - mn) * 2  // 鲜艳像素权重高
+            let lum = 0.299 * pr + 0.587 * pg + 0.114 * pb
+            let weight = (0.45 + (mx - mn) * 1.1) * (1.15 - lum * 0.5)
             r += pr * weight; g += pg * weight; b += pb * weight; w += weight
         }
         guard w > 0 else { return }
@@ -1707,82 +2732,31 @@ struct SeriesDetailView: View {
         }
     }
 
-    /// 背景容器高度：横版图维持饱满高度区间（至少 width * 0.88），
-    /// 让标题、按钮和底部卡片落在合适位置；竖版海报封顶 1.02 倍宽。
+    /// 背景容器高度（home15 加大显示范围）：横版图不再只按宽
+    /// 占 0.56 倍宽一小截，目标高度至少 0.98 倍宽，清晰图
+    /// scaledToFill 铺满并延伸到剧名位置渐隐；竖版封顶 1.08 倍宽。
     private func backdropImageHeight(width: CGFloat) -> CGFloat {
         let img = backdropImage ?? posterImage
             ?? ImageDiskCache.memoryImage(meta.posterURL ?? item.posterURL)
-        guard let img, img.size.height > 0 else { return width * 0.98 }
+        guard let img, img.size.height > 0 else { return width * 1.02 }
         let aspect = img.size.width / img.size.height
         if aspect >= 1 {
-            return max(width / aspect, width * 0.88)
+            return min(max(width / aspect * 1.45, width * 0.88), width * 1.08)
         }
-        return min(width * 1.02, width / aspect)
+        return min(width * 1.08, width / aspect)
     }
 
-    /// 沉浸背景：清晰图按原比例完整显示（不裁两侧/人脸），底层模糊填充
-    /// 保证宽屏两侧与下方缓冲高度无硬边，下沿起 smoothstep 渐变淡出到页面底色。
+    /// 沉浸背景：独立 PosterBackgroundView 组件（详情/共用），
+    /// 统一背景色 detailBackground 传入，渐变终点与页面同色。
     private func immersiveBackdrop(width: CGFloat, contentWidth: CGFloat) -> some View {
-        let imageHeight = backdropImageHeight(width: contentWidth)
-        let height = imageHeight + 36
-        let imageBottom = imageHeight / height
-        let fadeStart = max(imageBottom - 0.44, 0)
-        let steps = 28
-        var maskStops: [Gradient.Stop] = [.init(color: .white, location: 0)]
-        var scrimStops: [Gradient.Stop] = [.init(color: .clear, location: 0)]
-        for i in 0...steps {
-            let f = Double(i) / Double(steps)
-            let s = f * f * (3 - 2 * f)  // smoothstep
-            let location = fadeStart + (1 - fadeStart) * CGFloat(f)
-            maskStops.append(.init(color: .white.opacity(1 - s), location: location))
-            scrimStops.append(.init(color: pageTopColor.opacity(s), location: location))
-        }
-        let fadeMask = LinearGradient(stops: maskStops, startPoint: .top, endPoint: .bottom)
-        let scrim = LinearGradient(stops: scrimStops, startPoint: .top, endPoint: .bottom)
-
-        // 关键改动：专门给清晰图用的独立渐变遮罩，
-        // 从图自身高度的 55% 处开始，到 100%（下沿）前彻底淡到 0
-        let imageSelfMask = LinearGradient(
-            stops: [
-                .init(color: .white, location: 0),
-                .init(color: .white, location: 0.55),
-                .init(color: .white.opacity(0.65), location: 0.72),
-                .init(color: .white.opacity(0.22), location: 0.88),
-                .init(color: .clear, location: 1.0)
-            ],
-            startPoint: .top, endPoint: .bottom
+        PosterBackgroundView(
+            posterURL: meta.posterURL ?? item.posterURL,
+            backdropImage: backdropImage ?? posterImage,
+            width: width,
+            contentWidth: contentWidth,
+            imageHeight: backdropImageHeight(width: contentWidth),
+            background: detailBackground
         )
-
-        return ZStack(alignment: .top) {
-            // 底层模糊背景：铺满整个 height
-            CachedAsyncImage(url: meta.posterURL ?? item.posterURL) { image in
-                image.resizable().scaledToFill()
-            } placeholder: { Color.secondary.opacity(0.2) }
-            .frame(width: width, height: height)
-            .blur(radius: 22)
-            .clipped()
-            .overlay(Color.black.opacity(0.25))
-
-            // 顶层清晰图：套用 imageSelfMask，确保在图自身下沿就完全融进底层模糊图
-            Group {
-                if let backdropImage {
-                    Image(uiImage: backdropImage)
-                        .resizable().scaledToFit()
-                        .frame(width: contentWidth, alignment: .top)
-                        .transition(.opacity)
-                } else {
-                    CachedAsyncImage(url: meta.posterURL ?? item.posterURL) { image in
-                        image.resizable().scaledToFit()
-                    } placeholder: { Color.clear }
-                    .frame(width: contentWidth, alignment: .top)
-                }
-            }
-            .mask(imageSelfMask)
-        }
-        .frame(width: width, height: height)
-        .mask(fadeMask)
-        .overlay(scrim.frame(width: width, height: height))
-        .animation(.easeInOut(duration: 0.35), value: imageHeight)
     }
 
     /// 头图占位：高度与背景清晰图对齐（略收 6pt），标题随即压进
@@ -1897,7 +2871,7 @@ struct SeriesDetailView: View {
             .font(.system(size: 15, weight: .medium)).foregroundStyle(.primary.opacity(0.85))
             let genreLine = !meta.genres.isEmpty
                 ? meta.genres.joined(separator: "  ")
-                : (meta.category ?? "")
+                : (CategoryMap.name(for: meta.category) ?? "")
             if !genreLine.isEmpty {
                 Text(genreLine)
                     .font(.system(size: 15)).foregroundStyle(.secondary)
@@ -2144,6 +3118,51 @@ struct SeriesDetailView: View {
         return seasonNumbers.first ?? 1
     }
 
+    /// 演职人员（Sen 详情同式）：横排头像 + 名字 + 角色。
+    /// 数据来自作者接口 cast 字段或 TMDB credits 补充，无数据不显示、不造假。
+    @ViewBuilder private var castSection: some View {
+        if showCast, !meta.cast.isEmpty {
+            VStack(alignment: .leading, spacing: 10) {
+                Text("演职人员").font(.system(size: 20, weight: .medium))
+                    .padding(.horizontal, 16)
+                ScrollView(.horizontal, showsIndicators: false) {
+                    LazyHStack(alignment: .top, spacing: 14) {
+                        ForEach(meta.cast) { member in
+                            VStack(alignment: .leading, spacing: 4) {
+                                CachedAsyncImage(url: member.profileURL) { image in
+                                    image.resizable().scaledToFill()
+                                } placeholder: {
+                                    ZStack {
+                                        Color.secondary.opacity(0.18)
+                                        Image(systemName: "person.fill")
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
+                                .frame(width: 96, height: 96)
+                                .clipShape(RoundedRectangle(cornerRadius: 14))
+                                Text(member.name)
+                                    .font(.system(size: 14, weight: .medium))
+                                    .foregroundStyle(.primary).lineLimit(1)
+                                if let character = member.character, !character.isEmpty {
+                                    Text(character)
+                                        .font(.system(size: 12))
+                                        .foregroundStyle(.secondary).lineLimit(1)
+                                }
+                                Text("演员")
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(.secondary)
+                            }
+                            .frame(width: 96, alignment: .topLeading)
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.top, 2)
+        }
+    }
+
     private var episodeSections: some View {
         let season = effectiveSeason
         // 电影正片不分季：全部来源一组，标题「正片」，无季菜单/数字条
@@ -2240,8 +3259,19 @@ struct SeriesDetailView: View {
                 // 这里 onChange 直接驱动缩略图横向滚动定位居中，
                 // 不依赖外层竖向滚动的 proxy（嵌套滚动下不保证命中横向）
                 ScrollViewReader { cardProxy in
+                    // 集卡横滚区高度按卡片全高写死：简介是 TMDB 异步补进来的，
+                    // 靠内容自适应时横滚区高度会停在补简介前的旧值，
+                    // 简介两行被压成半行裁掉。给足全高，简介完整露出，
+                    // 下面的演职人员也不会顶上来。
+                    let cardW: CGFloat = hSizeClass == .regular ? 248 : 205
+                    let imageH = cardW * 115 / 205
+                    let titleH: CGFloat = meta.isMovie ? 0 : 28
+                    let hasOverview = groups.contains {
+                        !($0.first?.overview ?? "").isEmpty
+                    }
+                    let overviewH: CGFloat = hasOverview ? 50 : 0
                     ScrollView(.horizontal, showsIndicators: false) {
-                        LazyHStack(alignment: .top, spacing: 12) {
+                        LazyHStack(alignment: .top, spacing: 14) {
                             ForEach(groups, id: \.first!.id) { group in
                                 episodeCard(group)
                                     .id(group.first!.id)
@@ -2249,6 +3279,7 @@ struct SeriesDetailView: View {
                         }
                         .padding(.horizontal, 16)
                     }
+                    .frame(height: imageH + 6 + titleH + overviewH)
                     .onChange(of: cardAnchorId) { anchor in
                         guard let anchor else { return }
                         withAnimation(.easeInOut(duration: 0.35)) {
@@ -2344,16 +3375,24 @@ struct SeriesDetailView: View {
                     RoundedRectangle(cornerRadius: 14)
                         .stroke(isCurrent ? Color.white : Color.clear, lineWidth: 2.5)
                 )
-                Text(cardTitle(ep))
-                    .font(.system(size: 15, weight: .medium)).foregroundStyle(.primary)
-                    .lineLimit(1).frame(height: 20, alignment: .topLeading)
-                Text(ep.overview ?? "")
-                    .font(.system(size: 13)).foregroundStyle(overviewColor)
-                    .lineSpacing(2).lineLimit(2)
-                    .frame(height: 36, alignment: .topLeading)
-                Text(group.map(\.label).filter { !$0.isEmpty }.joined(separator: " / "))
-                    .font(.system(size: 12)).foregroundStyle(.secondary).lineLimit(1)
-                    .frame(height: 16, alignment: .topLeading)
+                // 电影卡下不再重复「正片」（区块标题已是正片，只留标题那个）；
+                // 简介为空不预留固定高，否则正片卡与演职之间留一整块空白。
+                if !meta.isMovie {
+                    Text(cardTitle(ep))
+                        .font(.system(size: 15, weight: .medium)).foregroundStyle(.primary)
+                        .lineLimit(1)
+                        .frame(minHeight: 22, alignment: .topLeading)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if let overview = ep.overview, !overview.isEmpty {
+                    Text(overview)
+                        .font(.system(size: 13)).foregroundStyle(overviewColor)
+                        .lineSpacing(3).lineLimit(2)
+                        // 不再写死高度：固定 frame 会把两行简介裁成半行。
+                        // 按文字自然高度完整显示，只给最小高对齐各卡。
+                        .frame(maxWidth: .infinity, minHeight: 44, alignment: .topLeading)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
             .frame(width: cardWidth, alignment: .topLeading)
             .fixedSize(horizontal: false, vertical: true)
@@ -2432,8 +3471,9 @@ struct SeriesDetailView: View {
             }
         }
         // TMDB 背景与详情接口并行，不串行等待（无 tmdb_id 跳过补全）
-        let tmdbTask = Task {
-            if let tmdbId { await enrichFromTMDB(tmdbId: tmdbId) }
+        let tmdbTask = Task { () -> TMDB.Enrichment? in
+            if let tmdbId { return await fetchTMDBEnrichment(tmdbId: tmdbId) }
+            return nil
         }
         do {
             let detail = try await PoolRouter.detail(item: item)
@@ -2446,6 +3486,7 @@ struct SeriesDetailView: View {
             if meta.score == nil { meta.score = kept.score }
             if meta.firstAirDate == nil { meta.firstAirDate = kept.firstAirDate }
             if meta.runtime == nil { meta.runtime = kept.runtime }
+            if meta.cast.isEmpty { meta.cast = kept.cast }
             if let poster = meta.posterURL, poster != item.posterURL {
                 Task {
                     if let image = await ImageDiskCache.image(for: poster) {
@@ -2460,7 +3501,9 @@ struct SeriesDetailView: View {
             if Self.useTMDBBackdrop, let b = meta.backdropURL {
                 Task { await preloadBackdrop(b) }
             }
-            _ = await tmdbTask.value
+            // TMDB 与详情并行：无论谁先回来，详情落定后再把补充
+            // （含演职）应用一遍，避免先到的 cast 被 meta 整体覆盖冲掉。
+            if let extra = await tmdbTask.value { applyTMDBEnrichment(extra) }
             if let tmdbId { await enrichEpisodesFromTMDB(tmdbId: tmdbId) }
         } catch {
             tmdbTask.cancel()
@@ -2478,9 +3521,16 @@ struct SeriesDetailView: View {
     }
 
     /// 填了 TMDB Key 才请求：补 backdrop（池子不给）与集剧照/集标题/集简介。
-    private func enrichFromTMDB(tmdbId: Int) async {
-        guard TMDB.apiKey != nil else { return }
-        guard let extra = await TMDB.enrich(tmdbId: tmdbId, seasons: [], mediaType: item.mediaType) else { return }
+    private func fetchTMDBEnrichment(tmdbId: Int) async -> TMDB.Enrichment? {
+        guard TMDB.apiKey != nil else { return nil }
+        let extra = await TMDB.enrich(tmdbId: tmdbId, seasons: [], mediaType: item.mediaType, includeCast: showCast)
+        // 先应用一次让背景尽早出；详情回来后 load() 会再应用，
+        // 保证演职等补充不被详情 meta 覆盖。
+        if let extra { applyTMDBEnrichment(extra) }
+        return extra
+    }
+
+    private func applyTMDBEnrichment(_ extra: TMDB.Enrichment) {
         let backdropEnabled = Self.useTMDBBackdrop
         if backdropEnabled, meta.backdropURL == nil { meta.backdropURL = extra.backdropURL }
         if !extra.genres.isEmpty { meta.genres = extra.genres }
@@ -2489,13 +3539,17 @@ struct SeriesDetailView: View {
         if meta.score == nil { meta.score = extra.score }
         if meta.firstAirDate == nil { meta.firstAirDate = extra.firstAirDate }
         if meta.runtime == nil { meta.runtime = extra.runtime }
-        if backdropEnabled, let backdrop = meta.backdropURL { await preloadBackdrop(backdrop) }
+        if meta.cast.isEmpty, !extra.cast.isEmpty { meta.cast = extra.cast }
+        if backdropEnabled, let backdrop = meta.backdropURL {
+            Task { await preloadBackdrop(backdrop) }
+        }
     }
 
     private func enrichEpisodesFromTMDB(tmdbId: Int) async {
         guard TMDB.apiKey != nil, !episodes.isEmpty, !meta.isMovie else { return }
         let seasons = episodes.compactMap(\.season)
-        guard let extra = await TMDB.enrich(tmdbId: tmdbId, seasons: seasons) else { return }
+        guard let extra = await TMDB.enrich(tmdbId: tmdbId, seasons: seasons, mediaType: item.mediaType, includeCast: showCast) else { return }
+        if meta.cast.isEmpty, !extra.cast.isEmpty { meta.cast = extra.cast }
         episodes = episodes.map { ep in
             var ep = ep
             if let season = ep.season, let episode = ep.episode,
@@ -2525,7 +3579,8 @@ struct SeriesDetailView: View {
             ProgressStore.clear(seriesKey: seriesKey, entryId: playingId)
             progressTick += 1
         }
-        // 1.08(3)：播完连播时，play() 拿到下一集后直删上一集；无下一集走退出直删。
+        // 双源版：连播换集时 play() 内直删上一集；无下一集退出
+        // 由 onDismiss 直删当前集。
         let enabled = UserDefaults.standard.object(forKey: "auto_next") as? Bool ?? true
         guard enabled, let next = adjacentEpisode(offset: 1) else {
             PlaybackDiagnostics.log("真播完，无下一集或连播关，关闭播放器")
@@ -2535,7 +3590,7 @@ struct SeriesDetailView: View {
         Task { await play(next) }
     }
 
-    /// 1.08(2)：拖进度停滞监测。先让内核原生 seek（命中缓冲最快）；
+    /// 1.08：拖进度停滞监测。先让内核原生 seek（命中缓冲最快）；
     /// 4 秒后还没落到目标附近、或落到了却没在播，判定旧直链 Range
     /// 被拒（直链失效时常见），重新还原取链并从拖动目标续播。
     /// 暂停状态下拖动且已落到目标不打扰；集尾附近不监测。
@@ -2659,7 +3714,7 @@ struct SeriesDetailView: View {
                 VStack(spacing: 0) {
                     Capsule().fill(Color.secondary.opacity(0.4))
                         .frame(width: 40, height: 5)
-                        .padding(.top, 8).padding(.bottom, 14)
+                        .padding(.top, 8).padding(.bottom, 18)
                     Text("外部播放").font(.system(size: 18, weight: .semibold))
                     Text("选择播放器打开当前剧集")
                         .font(.system(size: 13)).foregroundStyle(.secondary)
@@ -2763,7 +3818,8 @@ struct SeriesDetailView: View {
             UIApplication.shared.open(url) { opened in
                 DispatchQueue.main.async {
                     if opened {
-                        // 外部播放期间保留当前集，避免拖进度直链被拒；过期清理兜底。
+                        // 外部播放文件保留（外部播放器还在用直链），
+                        // 不在此直删。
                         ProgressStore.saveLastPlayed(seriesKey: seriesKey, entry: ep)
                         selectedGroupId = targetGroup(for: ep).first?.id
                         progressTick += 1
@@ -2813,7 +3869,7 @@ struct SeriesDetailView: View {
             do { restored = try await Cloud189.shared.restoreAndPlayURL(cas) }
             catch let e as StageError { throw e }
             catch { throw StageError(stage: "天翼秒传还原", underlying: error) }
-            // 1.08(3)：当前集保留不删，保证拖进度和大预加载；换集后删上一集。
+            // 双源版：当前集保留不删（拖进度/大预加载），换集后直删上一集。
             let previousFile = playingFile
             let record = ProgressStore.record(seriesKey: seriesKey, entryId: ep.id)
             startTime = resumeAt ?? ((record?.current ?? 0) > 10 ? (record?.current ?? 0) : 0)
@@ -2835,7 +3891,6 @@ struct SeriesDetailView: View {
                 Task { await Cloud189.shared.deleteAfterPlayback(previousFile) }
             }
             if item.isLibrary {
-                // 1.08(2)：周期心跳+停播上报，后台状态实时跟随本设备
                 startHeartbeat(itemId: ep.id)
             }
             lastAdvanceAt = Date()
@@ -3053,6 +4108,18 @@ enum ProgressStore {
                           updatedAt: Date(timeIntervalSince1970: v[2]))
         }.max { $0.updatedAt < $1.updatedAt }
     }
+    /// 首页继续观看：扫全部 progress_ 记录，每部取最近一条，按更新时间倒序。
+    static func allLatest() -> [(seriesKey: String, record: Record)] {
+        let defaults = UserDefaults.standard
+        var out: [(String, Record)] = []
+        for key in defaults.dictionaryRepresentation().keys where key.hasPrefix("progress_") {
+            let seriesKey = String(key.dropFirst("progress_".count))
+            if let record = latest(seriesKey: seriesKey) {
+                out.append((seriesKey, record))
+            }
+        }
+        return out.sorted { $0.1.updatedAt > $1.1.updatedAt }
+    }
 }
 
 /// 账号打码：手机号 138••••1234，邮箱首字+•••@域名，其余隐中间。
@@ -3069,6 +4136,166 @@ func maskAccount(_ raw: String) -> String {
     }
     if v.count <= 2 { return v }
     return "\(v.prefix(1))•••\(v.suffix(1))"
+}
+
+
+// MARK: 资源库 / 记录（Sen 五标签：首页 资源库 记录 搜索 设置）
+
+/// 资源库：全目录海报墙 + 分类筛选，边滑边加载，与首页同一接口。
+struct LibraryView: View {
+    @ObservedObject var state: AppState
+    @Environment(\.horizontalSizeClass) private var hSizeClass
+    @State private var items: [SeriesItem] = []
+    @State private var page = 1
+    @State private var hasMore = true
+    @State private var loading = false
+    @State private var filter: String? = nil
+    private static let cats = ["国产剧", "欧美剧", "日韩剧", "国漫", "日番",
+                               "华语电影", "欧美电影", "动画电影", "纪录片", "综艺"]
+    private var columns: [GridItem] {
+        [GridItem(.adaptive(minimum: hSizeClass == .regular ? 136 : 104), spacing: 12)]
+    }
+    private var shown: [SeriesItem] {
+        guard let filter else { return items }
+        return items.filter { $0.displayCategory == filter }
+    }
+
+    var body: some View {
+        ScrollView(showsIndicators: false) {
+            VStack(alignment: .leading, spacing: 14) {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        chip("全部", selected: filter == nil) { filter = nil }
+                        ForEach(Self.cats, id: \.self) { cat in
+                            chip(cat, selected: filter == cat) { filter = cat }
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                }
+                if !state.authorized {
+                    LoginPromptCard(state: state).padding(.horizontal)
+                } else if shown.isEmpty && !loading {
+                    Text(items.isEmpty ? "正在加载…" : "这个分类还没有已加载的条目，下滑加载更多")
+                        .foregroundStyle(.secondary).padding()
+                }
+                LazyVGrid(columns: columns, spacing: 16) {
+                    ForEach(shown) { item in
+                        NavigationLink(destination: SeriesDetailView(item: item)) {
+                            PosterCard(item: item)
+                        }
+                        .buttonStyle(.plain)
+                        .onAppear {
+                            if item.id == shown.last?.id, hasMore, !loading {
+                                Task { await loadNext() }
+                            }
+                        }
+                    }
+                }
+                .padding(.horizontal)
+                if loading { ProgressView().padding() }
+            }
+            .padding(.top, 8)
+            .padLimitedWidth(1024)
+        }
+        .background(Color(uiColor: .systemBackground))
+        .navigationTitle("资源库")
+        .refreshable { items = []; page = 1; hasMore = true; await loadNext() }
+        .task(id: "\(state.source.rawValue)-\(state.authorized)") {
+            if state.authorized && items.isEmpty { await loadNext() }
+        }
+        .onChange(of: state.source) { _ in
+            items = []; page = 1; hasMore = true; filter = nil
+            if state.authorized { Task { await loadNext() } }
+        }
+    }
+
+    private func chip(_ title: String, selected: Bool,
+                      action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: 14, weight: selected ? .semibold : .regular))
+                .padding(.horizontal, 14).padding(.vertical, 7)
+                .background(selected ? Color.primary
+                                     : Color.secondary.opacity(0.14), in: Capsule())
+                .foregroundStyle(selected ? Color(uiColor: .systemBackground)
+                                          : Color.primary)
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func loadNext() async {
+        guard state.authorized, !loading, hasMore else { return }
+        loading = true
+        defer { loading = false }
+        guard let result = try? await PoolRouter.catalog(page: page) else { return }
+        let known = Set(items.map(\.id))
+        items += result.items.filter { !known.contains($0.id) }
+        hasMore = result.hasMore && !result.items.isEmpty
+        page += 1
+        if page > 60 { hasMore = false }
+    }
+}
+
+/// 记录：继续观看记录 + 我的收藏，点进详情续播/查看。
+struct RecordsView: View {
+    @ObservedObject var state: AppState
+    @State private var favorites: [SeriesItem] = []
+    @State private var tick = 0
+
+    private var continueItems: [SeriesItem] {
+        let pool = favorites
+        return ProgressStore.allLatest().compactMap { entry in
+            pool.first { $0.id == entry.seriesKey
+                || ($0.tmdbId.map(String.init) ?? $0.id) == entry.seriesKey }
+        }
+    }
+
+    var body: some View {
+        List {
+            if !continueItems.isEmpty {
+                Section("继续观看") {
+                    ForEach(continueItems) { item in
+                        NavigationLink(destination: SeriesDetailView(item: item)) {
+                            recordRow(item)
+                        }
+                    }
+                }
+            }
+            Section("我的收藏") {
+                if favorites.isEmpty {
+                    Text("还没有收藏，首页轮播右上角爱心或详情页可收藏")
+                        .foregroundStyle(.secondary)
+                }
+                ForEach(favorites) { item in
+                    NavigationLink(destination: SeriesDetailView(item: item)) {
+                        recordRow(item)
+                    }
+                }
+                .onDelete { offsets in
+                    for i in offsets { _ = FavoritesStore.toggle(favorites[i]) }
+                    favorites = FavoritesStore.all()
+                    tick += 1
+                }
+            }
+        }
+        .id(tick)
+        .navigationTitle("记录")
+        .onAppear { favorites = FavoritesStore.all() }
+    }
+
+    private func recordRow(_ item: SeriesItem) -> some View {
+        HStack(spacing: 12) {
+            AdaptiveRemoteImage(url: item.posterURL, aspect: 2.0/3.0)
+                .frame(width: 44, height: 66)
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+            VStack(alignment: .leading, spacing: 3) {
+                Text(item.title).lineLimit(1)
+                Text([item.year, item.displayCategory].compactMap { $0 }
+                        .joined(separator: " · "))
+                    .font(.footnote).foregroundStyle(.secondary).lineLimit(1)
+            }
+        }
+    }
 }
 
 // MARK: 设置
@@ -3092,6 +4319,7 @@ struct SettingsView: View {
     @AppStorage("temp_retention_minutes") private var retentionMinutes = 1440
     @AppStorage("recycle_interval_minutes") private var recycleIntervalMinutes = 0
     @AppStorage("backdrop_source") private var backdropSource = "poster"
+    @AppStorage("show_cast") private var showCast = true
     @AppStorage("appearance_mode") private var appearanceMode = "system"
     @AppStorage("default_rate") private var defaultRate = 1.0
     @AppStorage("long_press_rate") private var longPressRate = 2.0
@@ -3104,7 +4332,7 @@ struct SettingsView: View {
     @State private var sweepStatus = ""
 
     var body: some View {
-        ScrollView {
+        ScrollView(showsIndicators: false) {
             Color.clear.frame(height: 0).scrollOffsetMarker
             VStack(alignment: .leading, spacing: 26) {
                 accountCard
@@ -3153,7 +4381,7 @@ struct SettingsView: View {
                                backdropSource == "tmdb" ? "TMDB横版背景图" : "片池海报")
                     }
                     .buttonStyle(.plain)
-                    if backdropSource == "tmdb" {
+                    if backdropSource == "tmdb" || showCast {
                         divider
                         NavigationLink {
                             TMDBKeyEditView(hasTMDBKey: $hasTMDBKey)
@@ -3162,6 +4390,10 @@ struct SettingsView: View {
                         }
                         .buttonStyle(.plain)
                     }
+                }
+
+                section("演职人员", footer: "关闭后详情页不显示演职人员，也不向 TMDB 请求演职数据") {
+                    toggleRow("person.2.fill", .indigo, "显示演职人员", $showCast)
                 }
 
                 section("播放器", footer: PlaybackPrefs.mpvAvailable ? "默认 KSPlayer 走苹果硬解更省电；mpv 杜比视界正确解码；系统 AV 原生画中画/投屏，MKV 自动拆封装。长按画面临时倍速，松开恢复默认倍速" : "mpv 需 iOS 16 或更高系统；系统 AV 原生画中画/投屏，MKV 自动拆封装。长按画面临时倍速，松开恢复默认倍速") {
@@ -3407,9 +4639,7 @@ struct SettingsView: View {
     }
 }
 
-/// 账户页（1.09 正式版）：CAS片池 / CAS片库的片源切换、
-/// 登录管理与域名修改统一收在这里。片源行点按切换，
-/// 右侧箭头进入对应账户管理，避免收起入口后登录退出无处可去。
+/// 账户页（1.09）：片源切换、两边登录管理与域名修改统一收在这里。
 struct AccountSettingsView: View {
     @ObservedObject var state: AppState
     @Binding var poolDomain: String
@@ -3612,7 +4842,7 @@ struct AboutView: View {
     }
 }
 
-/// CAS片池域名填写（二级页）：默认 caspool.339669.xyz，可改可恢复默认。
+/// 片池域名填写（二级页）：默认 caspool.339669.xyz，可改可恢复默认。
 struct PoolDomainEditView: View {
     @Binding var poolDomain: String
     @State private var text = CasPoolConfig.baseText
@@ -3651,7 +4881,7 @@ struct PoolDomainEditView: View {
     }
 }
 
-/// CAS片池账户管理：重新授权 / 退出（账户页箭头点进来）。
+/// 片池账号管理：重新授权 / 退出（主页大卡点进来）。
 struct PoolAccountView: View {
     @ObservedObject var state: AppState
     @State private var showAuth = false
@@ -3686,7 +4916,6 @@ struct PoolAccountView: View {
     }
 }
 
-/// CAS片库账户管理：账号/角色/配额剩余/下载开关/设备数/到期，登录与退出。
 struct LibraryAccountView: View {
     @ObservedObject var state: AppState
     @State private var showLogin = false
@@ -4293,7 +5522,7 @@ struct SeasonEpisodeListView: View {
 
     var body: some View {
         ScrollViewReader { proxy in
-            ScrollView {
+            ScrollView(showsIndicators: false) {
                 LazyVStack(spacing: 6) {
                     ForEach(groups, id: \.first!.id) { group in
                         episodeRow(group)
@@ -4440,7 +5669,6 @@ struct RoutePickerButton: UIViewRepresentable {
     }
     func updateUIView(_ uiView: AVRoutePickerView, context: Context) {}
 }
-
 
 /// SenPlayer 式三段进度条（1.09）：已播白色实段、已加载浅灰段
 /// （播放点前方）、未加载暗段，圆点拖动 seek。系统 Slider 画不了

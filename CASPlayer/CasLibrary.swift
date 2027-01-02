@@ -571,7 +571,7 @@ actor CasLibraryClient {
                     parts.append("\(c) 集")
                 }
             }
-            if let cat = str(d, ["category_label"]) { parts.append(cat) }
+            if let cat = CategoryMap.name(for: str(d, ["category_label", "category"])) { parts.append(cat) }
             var item = SeriesItem(id: rawId, tmdbId: int(d, ["tmdb_id"]),
                                   title: title, posterURL: poster,
                                   subtitle: parts.joined(separator: " · "),
@@ -581,6 +581,10 @@ actor CasLibraryClient {
                                   mediaType: mediaType)
             item.source = MediaSource.library.rawValue
             item.libraryId = libraryId
+            item.categoryLabel = str(d, ["category_label", "category"])
+            item.score = (d["vote_average"] as? NSNumber)?.doubleValue
+                ?? (d["score"] as? NSNumber)?.doubleValue
+                ?? str(d, ["rating"]).flatMap(Double.init)
             return item
         }
         let rawIds = dicts.compactMap { d in int(d, ["id"]).map { "lib-\($0)" } }
